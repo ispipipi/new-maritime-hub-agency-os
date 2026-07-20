@@ -1087,6 +1087,7 @@ let STATE = {
     'Dakar':'2026-06-26 07:40','Douala':'2026-06-25 19:10','Takoradi':'2026-06-26 06:55','Abidjan':'2026-06-26 08:05',
   },
   historyYear:'All',
+  historyMonth:'All',
   historySearch:'',
   historyProduct:'All',
   historyPort:'All',
@@ -1094,6 +1095,10 @@ let STATE = {
   mgmtSection:'general',
   portInfoSection:'tariffs',
   portInfoSelectedPort:'Douala',
+  portInfoSelections:{
+    restrictions:['Douala'],
+    clearance:['Douala'],
+  },
   tariffVesselInputs:{GT:28400, NT:14200, LOA:183, QTY:45000},
 };
 
@@ -1282,6 +1287,427 @@ function fmtDate(s){
   return d.toLocaleDateString('en-GB',{day:'2-digit',month:'short'}) + ' ' + d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
 }
 
+function escapeHtml(value){
+  return String(value ?? '')
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
+}
+
+function slugifyFilePart(value){
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g,'-')
+    .replace(/^-+|-+$/g,'') || 'document';
+}
+
+function downloadBlob(filename, type, contents){
+  const blob = new Blob(['\ufeff', contents], {type});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 1000);
+}
+
+function renderExportActionButtons(caseId, docType){
+  const label = docType.toUpperCase();
+  return `
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <button class="btn btn-primary" style="justify-content:center;min-width:152px;" onclick="exportCaseDocument('${caseId}','${docType}','pdf')">${ICONS.doc} Export ${label} PDF</button>
+    <button class="btn btn-ghost" style="justify-content:center;min-width:152px;" onclick="exportCaseDocument('${caseId}','${docType}','excel')">${ICONS.doc} Export ${label} Excel</button>
+  </div>
+  `;
+}
+
+function getPdaWorkingLines(c){
+  if(!STATE.pdaProforma) STATE.pdaProforma = {};
+  if(!STATE.pdaProforma[c.id]){
+    STATE.pdaProforma[c.id] = buildPdaLines(c).map(l=>({...l, proforma:l.amt}));
+  }
+  return STATE.pdaProforma[c.id];
+}
+
+function getFdaWorkingLines(c){
+  if(c.fda==null) return [];
+  if(!STATE.fdaProforma) STATE.fdaProforma = {};
+  if(!STATE.fdaProforma[c.id]){
+    const pdaLines = buildPdaLines(c);
+    const variancePattern = [1.00, 1.08, 1.00, 1.00, 1.15, 1.00, 1.0];
+    let running = 0;
+    const lines = pdaLines.map((l,i)=>{
+      let fdaAmt = Math.round(l.amt * (variancePattern[i]||1));
+      running += fdaAmt;
+      return {...l, pdaAmt:l.amt, fdaAmt};
+    });
+    lines[lines.length-1].fdaAmt += (c.fda - running);
+    STATE.fdaProforma[c.id] = lines.map(l=>({...l, proforma:l.fdaAmt}));
+  }
+  return STATE.fdaProforma[c.id];
+}
+
+function buildCaseExportData(c, docType){
+  const allLines = docType==='pda' ? getPdaWorkingLines(c) : getFdaWorkingLines(c);
+  const parties = c.billingParties || [];
+  const billingSummary = parties.map(bp=>({
+    entity: bp.entity,
+    role: bp.role,
+    share: bp.pdaShare || 0,
+    currency: getBillingPartyCurrency(c, bp),
+    collectingBank: bp.collectingBank || '—',
+    remittanceBank: bp.remittanceBank || '—',
+  }));
+  const pdaMargin = docType==='pda' ? getPdaGrossMarginSummary(c) : null;
+  const notes = docType==='fda' ? (c.billingInstructions || []) : [];
+
+  return {
+    docType,
+    title: docType==='pda' ? 'NEW MARITIME PDA' : 'NEW MARITIME FDA',
+    subtitle: docType==='pda' ? 'Client version with editable proforma values' : 'Client version with final FDA values',
+    fileBase: `${c.id}-${slugifyFilePart(c.vessel)}-${docType}`,
+    caseMeta: [
+      ['Case #', c.id],
+      ['Vessel', c.vessel],
+      ['Client', c.client],
+      ['Port', c.port],
+      ['Terminal', c.terminal || '—'],
+      ['Local Agent', c.subagent],
+      ['Generated', fmtDate(new Date().toISOString().slice(0,16).replace('T',' '))],
+    ],
+    billingSummary,
+    marginRows: docType==='pda' ? parties.map(bp=>({
+      entity: bp.entity,
+      margin: pdaMargin?.byEntity?.[bp.id] ?? 0,
+    })) : [],
+    marginTotal: pdaMargin?.total ?? 0,
+    notes,
+    sections: COST_PARTIES.map(p=>{
+      const rows = allLines.filter(l=>l.costParty===p.key);
+      const total = rows.reduce((sum,l)=>sum+(l.proforma || 0),0);
+      return {
+        label: p.label,
+        rows: rows.map(l=>({
+          concept: l.label,
+          currency: l.currency || getCaseCostCurrency(c),
+          amount: l.proforma || 0,
+          remarks: l.remarks || '',
+        })),
+        total,
+      };
+    }).filter(section=>section.rows.length>0),
+  };
+}
+
+function renderCaseExportHtml(doc){
+  const noteBlock = doc.notes.length ? `
+    <div class="export-card">
+      <h3>Billing Instructions</h3>
+      <table>
+        <thead><tr><th>Date</th><th>Author</th><th>Instruction</th></tr></thead>
+        <tbody>
+          ${doc.notes.map(note=>`
+            <tr>
+              <td>${escapeHtml(fmtDate(note.date))}</td>
+              <td>${escapeHtml(note.author)}</td>
+              <td>${escapeHtml(note.note)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  ` : '';
+
+  const marginBlock = doc.docType==='pda' ? `
+    <div class="export-card">
+      <h3>Gross Margin Summary</h3>
+      <table>
+        <thead><tr><th>Entity</th><th style="text-align:right;">Gross Margin</th></tr></thead>
+        <tbody>
+          ${doc.marginRows.map(row=>`
+            <tr>
+              <td>${escapeHtml(row.entity)}</td>
+              <td style="text-align:right;">${escapeHtml(fmtMoney(row.margin))}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+        <tfoot><tr><td>Total</td><td style="text-align:right;">${escapeHtml(fmtMoney(doc.marginTotal))}</td></tr></tfoot>
+      </table>
+    </div>
+  ` : '';
+
+  return `
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>${escapeHtml(doc.title)} - ${escapeHtml(doc.fileBase)}</title>
+    <style>
+      body{font-family:Arial,sans-serif;margin:28px;color:#1c2434;background:#fff;}
+      .export-head{margin-bottom:24px;padding-bottom:18px;border-bottom:2px solid #d8dee8;}
+      .export-head h1{margin:0 0 6px;font-size:24px;letter-spacing:.02em;}
+      .export-head p{margin:0;color:#5f6d82;font-size:13px;}
+      .meta-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 18px;margin:18px 0 24px;}
+      .meta-item{padding:10px 12px;border:1px solid #d8dee8;border-radius:8px;background:#f8fafc;}
+      .meta-item strong{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#6f7d92;margin-bottom:4px;}
+      .export-card{margin-top:18px;}
+      .export-card h3{margin:0 0 10px;font-size:15px;color:#1c2434;}
+      table{width:100%;border-collapse:collapse;margin:0 0 16px;}
+      th,td{border:1px solid #d8dee8;padding:8px 10px;font-size:12px;vertical-align:top;}
+      th{background:#eef3f8;text-align:left;color:#314258;}
+      tfoot td{font-weight:700;background:#f8fafc;}
+      .section-title{margin:24px 0 10px;font-size:16px;color:#1c2434;}
+      @media print{
+        body{margin:18px;}
+        .meta-grid{grid-template-columns:repeat(2,minmax(0,1fr));}
+      }
+    </style>
+  </head>
+  <body>
+    <div class="export-head">
+      <h1>${escapeHtml(doc.title)}</h1>
+      <p>${escapeHtml(doc.subtitle)}</p>
+    </div>
+
+    <div class="meta-grid">
+      ${doc.caseMeta.map(([label,value])=>`
+        <div class="meta-item">
+          <strong>${escapeHtml(label)}</strong>
+          <span>${escapeHtml(value)}</span>
+        </div>
+      `).join('')}
+    </div>
+
+    <div class="export-card">
+      <h3>Billing Parties</h3>
+      <table>
+        <thead><tr><th>Entity</th><th>Role</th><th style="text-align:right;">Share</th><th>Currency</th><th>Collecting Bank</th><th>Remittance Bank</th></tr></thead>
+        <tbody>
+          ${doc.billingSummary.map(row=>`
+            <tr>
+              <td>${escapeHtml(row.entity)}</td>
+              <td>${escapeHtml(row.role)}</td>
+              <td style="text-align:right;">${escapeHtml(fmtMoney(row.share))}</td>
+              <td>${escapeHtml(row.currency)}</td>
+              <td>${escapeHtml(row.collectingBank)}</td>
+              <td>${escapeHtml(row.remittanceBank)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+
+    ${marginBlock}
+
+    ${doc.sections.map(section=>`
+      <div class="export-card">
+        <div class="section-title">${escapeHtml(section.label)}</div>
+        <table>
+          <thead><tr><th>Concept</th><th>Currency</th><th style="text-align:right;">Client Amount</th><th>Remarks</th></tr></thead>
+          <tbody>
+            ${section.rows.map(row=>`
+              <tr>
+                <td>${escapeHtml(row.concept)}</td>
+                <td>${escapeHtml(row.currency)}</td>
+                <td style="text-align:right;">${escapeHtml(fmtMoney(row.amount))}</td>
+                <td>${escapeHtml(row.remarks || '—')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+          <tfoot><tr><td colspan="2">Subtotal</td><td style="text-align:right;">${escapeHtml(fmtMoney(section.total))}</td><td></td></tr></tfoot>
+        </table>
+      </div>
+    `).join('')}
+
+    ${noteBlock}
+  </body>
+  </html>
+  `;
+}
+
+function exportCaseDocument(caseId, docType, format){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const doc = buildCaseExportData(c, docType);
+  const html = renderCaseExportHtml(doc);
+
+  if(format==='excel'){
+    downloadBlob(`${doc.fileBase}.xls`, 'application/vnd.ms-excel;charset=utf-8', html);
+    showToast(`${doc.title} exported to Excel`);
+    return;
+  }
+
+  const win = window.open('', '_blank');
+  if(!win){
+    showToast('Pop-up blocked — allow pop-ups to export PDF');
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(()=>{
+    win.print();
+  }, 250);
+  showToast(`${doc.title} ready to save as PDF`);
+}
+
+function getPortInfoSelection(sectionKey, fallbackPort){
+  if(!STATE.portInfoSelections) STATE.portInfoSelections = {restrictions:['Douala'], clearance:['Douala']};
+  if(!STATE.portInfoSelections[sectionKey]) STATE.portInfoSelections[sectionKey] = fallbackPort ? [fallbackPort] : [];
+  return STATE.portInfoSelections[sectionKey];
+}
+
+function togglePortInfoSelection(sectionKey, port){
+  const selection = getPortInfoSelection(sectionKey, port);
+  const idx = selection.indexOf(port);
+  if(idx>=0){
+    selection.splice(idx,1);
+  } else {
+    selection.push(port);
+  }
+  if(selection.length===0 && port){
+    selection.push(port);
+  }
+  render();
+}
+
+function selectAllPortInfoPorts(sectionKey){
+  if(!STATE.portInfoSelections) STATE.portInfoSelections = {};
+  STATE.portInfoSelections[sectionKey] = PORTS.slice();
+  render();
+}
+
+function clearPortInfoSelection(sectionKey){
+  const fallbackPort = STATE.portInfoSelectedPort || PORTS[0];
+  if(!STATE.portInfoSelections) STATE.portInfoSelections = {};
+  STATE.portInfoSelections[sectionKey] = [fallbackPort];
+  render();
+}
+
+function renderPortInfoExportActions(sectionKey, selectedPort){
+  const selection = getPortInfoSelection(sectionKey, selectedPort);
+  const noun = sectionKey==='restrictions' ? 'restriction report' : 'clearance pack';
+  const title = sectionKey==='restrictions' ? 'Export Scope' : 'NEW MARITIME Export Scope';
+  return `
+  <div class="panel" style="margin-bottom:18px;">
+    <div class="panel-head"><h3>${title}</h3><span class="meta">${selection.length} port${selection.length===1?'':'s'} selected</span></div>
+    <div class="panel-body">
+      <div style="font-size:12.5px;color:var(--text-low);margin-bottom:12px;">Builds a ${noun} for the selected ports. Use the checkmarks on the left to include one, several, or all ports.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-ghost btn-sm" onclick="selectAllPortInfoPorts('${sectionKey}')">${ICONS.check} Select all</button>
+        <button class="btn btn-ghost btn-sm" onclick="clearPortInfoSelection('${sectionKey}')">${ICONS.x} Clear</button>
+        <button class="btn btn-primary btn-sm" onclick="exportPortInfoDocument('${sectionKey}','pdf')">${ICONS.doc} Export PDF</button>
+        <button class="btn btn-ghost btn-sm" onclick="exportPortInfoDocument('${sectionKey}','word')">${ICONS.doc} Export Word</button>
+      </div>
+    </div>
+  </div>
+  `;
+}
+
+function buildPortInfoExportData(sectionKey){
+  const selectedPort = STATE.portInfoSelectedPort || 'Douala';
+  const selectedPorts = getPortInfoSelection(sectionKey, selectedPort).slice();
+  const ports = (selectedPorts.length ? selectedPorts : [selectedPort]).map(port=>{
+    if(sectionKey==='restrictions'){
+      const data = PORT_RESTRICTIONS[port] || {loadedAt:null, sourceFile:null, notes:[]};
+      return {
+        port,
+        loadedAt: data.loadedAt ? fmtDate(data.loadedAt) : 'Not loaded',
+        sourceFile: data.sourceFile || 'No source file attached',
+        notes: data.notes && data.notes.length ? data.notes : ['No restrictions on file yet.'],
+      };
+    }
+    const data = PORT_CLEARANCE[port] || {loadedAt:null, notes:''};
+    return {
+      port,
+      loadedAt: data.loadedAt ? fmtDate(data.loadedAt) : 'Not loaded',
+      notes: data.notes ? [data.notes] : ['No clearance notes on file yet.'],
+    };
+  });
+
+  return {
+    sectionKey,
+    title: sectionKey==='restrictions' ? 'Port Restrictions Report' : 'NEW MARITIME Port Clearance Pack',
+    subtitle: sectionKey==='restrictions'
+      ? 'Selected operational restrictions by port'
+      : 'Selected port clearance procedures in NEW MARITIME format',
+    fileBase: `${sectionKey}-${slugifyFilePart(ports.map(p=>p.port).join('-').slice(0,80))}`,
+    generatedAt: fmtDate(new Date().toISOString().slice(0,16).replace('T',' ')),
+    ports,
+  };
+}
+
+function renderPortInfoExportHtml(doc){
+  return `
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>${escapeHtml(doc.title)}</title>
+    <style>
+      body{font-family:Arial,sans-serif;margin:28px;color:#1c2434;background:#fff;}
+      .header{margin-bottom:22px;padding-bottom:16px;border-bottom:2px solid #d8dee8;}
+      .header h1{margin:0 0 6px;font-size:24px;}
+      .header p{margin:0;color:#5f6d82;font-size:13px;}
+      .meta{margin-top:8px;font-size:12px;color:#6f7d92;}
+      .card{margin-top:18px;padding:18px;border:1px solid #d8dee8;border-radius:10px;page-break-inside:avoid;}
+      .card h2{margin:0 0 6px;font-size:18px;color:#1c2434;}
+      .card .sub{margin:0 0 14px;font-size:11px;color:#6f7d92;text-transform:uppercase;letter-spacing:.08em;}
+      .card .source{margin-bottom:12px;font-size:12px;color:#314258;}
+      ul{margin:0;padding-left:18px;}
+      li{margin-bottom:8px;font-size:12px;line-height:1.55;}
+      .paragraph{font-size:12px;line-height:1.7;white-space:pre-wrap;}
+      @media print{body{margin:18px;}}
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>${escapeHtml(doc.title)}</h1>
+      <p>${escapeHtml(doc.subtitle)}</p>
+      <div class="meta">Generated ${escapeHtml(doc.generatedAt)} · ${doc.ports.length} port${doc.ports.length===1?'':'s'}</div>
+    </div>
+    ${doc.ports.map(entry=>`
+      <div class="card">
+        <h2>${escapeHtml(entry.port)}</h2>
+        <div class="sub">${doc.sectionKey==='restrictions' ? 'Port Restrictions' : 'Port Clearance'}</div>
+        <div class="source">Loaded: ${escapeHtml(entry.loadedAt)}${entry.sourceFile ? ` · Source: ${escapeHtml(entry.sourceFile)}` : ''}</div>
+        ${doc.sectionKey==='restrictions'
+          ? `<ul>${entry.notes.map(note=>`<li>${escapeHtml(note)}</li>`).join('')}</ul>`
+          : `<div class="paragraph">${escapeHtml(entry.notes[0])}</div>`
+        }
+      </div>
+    `).join('')}
+  </body>
+  </html>
+  `;
+}
+
+function exportPortInfoDocument(sectionKey, format){
+  const doc = buildPortInfoExportData(sectionKey);
+  const html = renderPortInfoExportHtml(doc);
+  if(format==='word'){
+    downloadBlob(`${doc.fileBase}.doc`, 'application/msword;charset=utf-8', html);
+    showToast(`${doc.title} exported to Word`);
+    return;
+  }
+  const win = window.open('', '_blank');
+  if(!win){
+    showToast('Pop-up blocked — allow pop-ups to export PDF');
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(()=>{ win.print(); }, 250);
+  showToast(`${doc.title} ready to save as PDF`);
+}
+
 function statusChip(s){
   const map = {
     anchored:['Anchored','anchored'], berthed:['Berthed','berthed'], expected:['Expected','expected'],
@@ -1296,9 +1722,9 @@ function statusChip(s){
 
 function fundsChip(v){
   if(v.fundsStatus==='done') return `<span class="chip done"><span class="chip-dot"></span>Done</span>`;
-  // urgency tiers relative to ETB (ETA+4h proxy), simulated against a fixed "now"
-  const etb = new Date(v.eta.replace(' ','T')).getTime() + 4*3600*1000;
-  const hoursLeft = (etb - new Date('2026-06-25T12:00:00').getTime()) / 36e5;
+  // urgency tiers relative to ETA, simulated against a fixed "now"
+  const eta = new Date(v.eta.replace(' ','T')).getTime();
+  const hoursLeft = (eta - new Date('2026-06-25T12:00:00').getTime()) / 36e5;
   if(hoursLeft<=12) return `<span class="chip alert-rr">🚨 12h</span>`;
   if(hoursLeft<=24) return `<span class="chip alert-r">🔴 24h</span>`;
   if(hoursLeft<=48) return `<span class="chip alert-o">🟠 48h</span>`;
@@ -1412,7 +1838,7 @@ function renderOperations(){
     <div class="scroll-x">
     <table>
       <thead><tr>
-        <th>Case #</th><th class="mono">GAT Ref.</th><th>Vessel</th><th>Principal</th><th>Client</th><th>Port</th><th class="mono">ETA</th><th>Live Status</th><th>Register</th><th>Team</th><th>Funds</th>
+        <th>Case #</th><th class="mono">GAT Ref.</th><th>Vessel</th><th>Principal</th><th>Client</th><th>Port</th><th>Terminal</th><th class="mono">ETA</th><th>Live Status</th><th>Register</th><th>Team</th><th>Funds</th>
       </tr></thead>
       <tbody>
         ${rows.map(v=>`
@@ -1423,6 +1849,7 @@ function renderOperations(){
             <td>${v.principal}</td>
             <td>${v.client}</td>
             <td>${v.port}</td>
+            <td>${v.terminal || '—'}</td>
             <td class="mono">${fmtDate(v.eta)}</td>
             <td>${statusChip(v.status)}</td>
             <td>${statusChip(v.regStatus)}</td>
@@ -1430,7 +1857,7 @@ function renderOperations(){
             <td>${v.regStatus==='quoted' ? `<span class="chip na"><span class="chip-dot"></span>N/A</span>` : fundsChip(v)}</td>
           </tr>
         `).join('')}
-        ${rows.length===0?`<tr><td colspan="11"><div class="empty-state">No cases match this filter.</div></td></tr>`:''}
+        ${rows.length===0?`<tr><td colspan="12"><div class="empty-state">No cases match this filter.</div></td></tr>`:''}
       </tbody>
     </table>
     </div>
@@ -1686,19 +2113,26 @@ function renderCreatePdaModal(m){
 /* ============ MODULE: HISTORY — archive of closed cases ============ */
 function renderHistory(){
   const yearFilter = STATE.historyYear || 'All';
+  const monthFilter = STATE.historyMonth || 'All';
   const searchTerm = (STATE.historySearch || '').toLowerCase();
   const productFilter = STATE.historyProduct || 'All';
   const portFilter = STATE.historyPort || 'All';
   const histStatusFilter = STATE.historyStatusFilter || 'all';
   const FINAL_STATES = ['readyToInvoice','invoiced','collected'];
+  const MONTHS = [
+    ['01','Jan'],['02','Feb'],['03','Mar'],['04','Apr'],['05','May'],['06','Jun'],
+    ['07','Jul'],['08','Aug'],['09','Sep'],['10','Oct'],['11','Nov'],['12','Dec'],
+  ];
+  const historyPool = histStatusFilter==='all'
+    ? VESSELS.slice()
+    : VESSELS.filter(v=>FINAL_STATES.includes(v.regStatus) && v.regStatus===histStatusFilter);
 
-  let rows = VESSELS.filter(v=>FINAL_STATES.includes(v.regStatus));
-
-  if(histStatusFilter!=='all'){
-    rows = rows.filter(v=> v.regStatus===histStatusFilter);
-  }
+  let rows = historyPool.slice();
   if(yearFilter!=='All'){
     rows = rows.filter(v=> v.eta.startsWith(yearFilter));
+  }
+  if(monthFilter!=='All'){
+    rows = rows.filter(v=> v.eta.slice(5,7)===monthFilter);
   }
   if(productFilter!=='All'){
     rows = rows.filter(v=> v.cargoes.some(cg=>cg.type===productFilter));
@@ -1718,27 +2152,33 @@ function renderHistory(){
   }
   rows = rows.slice().sort((a,b)=> new Date(b.eta) - new Date(a.eta));
 
-  const closedPool = VESSELS.filter(v=>FINAL_STATES.includes(v.regStatus));
-  const years = ['All', ...new Set(closedPool.map(v=>v.eta.slice(0,4)))];
-  const products = ['All', ...new Set(closedPool.flatMap(v=>v.cargoes.map(cg=>cg.type)))];
-  const ports = ['All', ...new Set(closedPool.map(v=>v.port))];
+  const filterPool = histStatusFilter==='all' ? VESSELS : VESSELS.filter(v=>FINAL_STATES.includes(v.regStatus));
+  const years = ['All', ...new Set(filterPool.map(v=>v.eta.slice(0,4)))];
+  const months = ['All', ...MONTHS.filter(([key])=> filterPool.some(v=>v.eta.slice(5,7)===key)).map(([key,label])=>({key,label}))];
+  const products = ['All', ...new Set(filterPool.flatMap(v=>v.cargoes.map(cg=>cg.type)))];
+  const ports = ['All', ...new Set(filterPool.map(v=>v.port))];
   const totalAgencyFees = rows.reduce((s,v)=>s+v.agencyFee,0);
   const totalQty = rows.reduce((s,v)=> s + v.cargoes.reduce((s2,cg)=> s2 + (parseFloat((cg.qty+'').replace(/[^\d.]/g,''))||0), 0), 0);
+  const historyModeLabel = histStatusFilter==='all' ? 'Cross-module register with History All including operating vessels' : 'Archive of closed cases — searchable record for future reference';
+  const caseCountLabel = histStatusFilter==='all' ? 'Cases Shown' : 'Closed Cases';
+  const caseCountMeta = histStatusFilter==='all' ? 'History All including operating vessels' : 'Matching current filter';
+  const movementColumnLabel = histStatusFilter==='all' ? 'ATS / ETA' : 'Closed (ATS)';
+  const emptyStateLabel = histStatusFilter==='all' ? 'No cases match this search.' : 'No closed cases match this search.';
 
   return `
   <div class="view-header">
     <div>
       <div class="view-title">History</div>
-      <div class="view-subtitle">Archive of closed cases — searchable record for future reference</div>
+      <div class="view-subtitle">${historyModeLabel}</div>
     </div>
   </div>
 
   <div class="grid grid-4" style="margin-bottom:20px;">
     <div class="kpi">
       <div class="kpi-accent" style="background:var(--st-closed);"></div>
-      <span class="kpi-label">Closed Cases</span>
+      <span class="kpi-label">${caseCountLabel}</span>
       <span class="kpi-value">${rows.length}</span>
-      <span class="kpi-trend" style="color:var(--text-low);">Matching current filter</span>
+      <span class="kpi-trend" style="color:var(--text-low);">${caseCountMeta}</span>
     </div>
     <div class="kpi">
       <div class="kpi-accent" style="background:var(--steel);"></div>
@@ -1768,6 +2208,12 @@ function renderHistory(){
       <span style="font-size:11px;color:var(--text-low);font-weight:600;text-transform:uppercase;letter-spacing:.3px;margin-right:4px;">Year</span>
       ${years.map(y=>`<button class="pill ${yearFilter===y?'active':''}" onclick="setHistoryYear('${y}')">${y}</button>`).join('')}
       <div class="filter-sep"></div>
+      <select onchange="setHistoryMonth(this.value)" style="background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:20px;padding:6px 11px;color:var(--text-mid);font-size:12px;font-weight:600;">
+        ${months.map(m=> typeof m==='string'
+          ? `<option value="${m}" ${monthFilter===m?'selected':''}>All months</option>`
+          : `<option value="${m.key}" ${monthFilter===m.key?'selected':''}>${m.label}</option>`
+        ).join('')}
+      </select>
       <select onchange="setHistoryProduct(this.value)" style="background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:20px;padding:6px 11px;color:var(--text-mid);font-size:12px;font-weight:600;">
         ${products.map(p=>`<option value="${p}" ${productFilter===p?'selected':''}>${p==='All'?'All products':p}</option>`).join('')}
       </select>
@@ -1780,7 +2226,7 @@ function renderHistory(){
     <div class="scroll-x">
     <table>
       <thead><tr>
-        <th>Case #</th><th class="mono">GAT Ref.</th><th>Vessel</th><th>Product</th><th>Quantity</th><th>Disponent Owner</th><th>Port</th><th>Local Agent</th><th class="mono">Closed (ATS)</th><th style="text-align:right;">Final PDA</th><th style="text-align:right;">Final FDA</th><th>Status</th>
+        <th>Case #</th><th class="mono">GAT Ref.</th><th>Vessel</th><th>Product</th><th>Quantity</th><th>Disponent Owner</th><th>Port</th><th>Local Agent</th><th class="mono">${movementColumnLabel}</th><th style="text-align:right;">Final PDA</th><th style="text-align:right;">Final FDA</th><th>Status</th>
       </tr></thead>
       <tbody>
         ${rows.map(v=>`
@@ -1793,13 +2239,13 @@ function renderHistory(){
             <td>${v.disponentOwner}</td>
             <td>${v.port}</td>
             <td>${v.subagent}</td>
-            <td class="mono">${fmtDate(v.ats)}</td>
+            <td class="mono">${v.ats ? fmtDate(v.ats) : fmtDate(v.eta)}</td>
             <td class="mono" style="text-align:right;">${fmtMoney(v.pda)}</td>
             <td class="mono" style="text-align:right;">${v.fda!=null?fmtMoney(v.fda):'—'}</td>
             <td>${statusChip(v.regStatus)}</td>
           </tr>
         `).join('')}
-        ${rows.length===0?`<tr><td colspan="12"><div class="empty-state">No closed cases match this search.</div></td></tr>`:''}
+        ${rows.length===0?`<tr><td colspan="12"><div class="empty-state">${emptyStateLabel}</div></td></tr>`:''}
       </tbody>
     </table>
     </div>
@@ -1808,6 +2254,7 @@ function renderHistory(){
 }
 
 function setHistoryYear(y){ STATE.historyYear=y; render(); }
+function setHistoryMonth(m){ STATE.historyMonth=m; render(); }
 function setHistoryStatusFilter(s){ STATE.historyStatusFilter=s; render(); }
 function setHistoryProduct(p){ STATE.historyProduct=p; render(); }
 function setHistoryPort(p){ STATE.historyPort=p; render(); }
@@ -1983,12 +2430,12 @@ function renderPrefundingPanels(c){
         </div>
         ${done
           ? `<div class="alert-banner g">${ICONS.check} Funds Received confirmed for ${bp.entity}</div>`
-          : `<div class="alert-banner r">${ICONS.alert} Funds Received incomplete for ${bp.entity} — alarm active, 72h window before ETB</div>`
+          : `<div class="alert-banner r">${ICONS.alert} Funds Received incomplete for ${bp.entity} — alarm active, 72h window before ETA</div>`
         }
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;margin-bottom:14px;">
           ${[['72h','y'],['48h','o'],['24h','r'],['12h','rr']].map(([t,cls])=>`
             <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line-soft);">
-              <span style="font-size:12.5px;color:var(--text-mid);">Threshold ${t} before ETB</span>
+              <span style="font-size:12.5px;color:var(--text-mid);">Threshold ${t} before ETA</span>
               <span class="chip alert-${cls}">${t==='72h'?'🟡':t==='48h'?'🟠':t==='24h'?'🔴':'🚨'} ${t}</span>
             </div>`).join('')}
         </div>
@@ -2110,21 +2557,17 @@ function buildPdaLines(c){
     const standardAmt = Math.round(c.pda*pct);
     const flagged = c.pdaFlag && (k==='Agency fee' || k==='Tug');
     const amt = flagged ? Math.round(standardAmt*1.35) : standardAmt;
-    return {label:k, amt, standardAmt, flagged, remarks: TYPICAL_REMARKS[k]||'', costParty: DEFAULT_COST_PARTY[k]||'charterer'};
+    return {label:k, amt, standardAmt, flagged, remarks: TYPICAL_REMARKS[k]||'', costParty: DEFAULT_COST_PARTY[k]||'charterer', currency:getCaseCostCurrency(c)};
   });
   const misc = c.pda - lineItems.reduce((s,l)=>s+l.amt,0);
-  lineItems.push({label:'Other / miscellaneous', amt:misc, standardAmt:misc, flagged:false, remarks:'', costParty: DEFAULT_COST_PARTY['Other / miscellaneous']});
+  lineItems.push({label:'Other / miscellaneous', amt:misc, standardAmt:misc, flagged:false, remarks:'', costParty: DEFAULT_COST_PARTY['Other / miscellaneous'], currency:getCaseCostCurrency(c)});
   return lineItems;
 }
 
 /* ---- TAB 3: PDA — OCR upload, per-line benchmark, client-proforma column (editable), remarks, add lines, query builder ---- */
 /* Split into three cost-party sub-tabs: Charterer Cost / Disponent Owner Cost / Owner's Matter Cost */
 function renderTabPDA(c){
-  if(!STATE.pdaProforma) STATE.pdaProforma = {};
-  if(!STATE.pdaProforma[c.id]){
-    STATE.pdaProforma[c.id] = buildPdaLines(c).map(l=>({...l, proforma:l.amt}));
-  }
-  const allLines = STATE.pdaProforma[c.id];
+  const allLines = getPdaWorkingLines(c);
   const costTab = STATE.pdaCostTab || 'charterer';
 
   return `
@@ -2145,6 +2588,8 @@ function renderTabPDA(c){
 function renderBillingPartiesPanel(c, context){
   const parties = c.billingParties || [];
   const showBanks = context !== 'fda';
+  const showMargin = context === 'pda';
+  const marginSummary = showMargin ? getPdaGrossMarginSummary(c) : null;
   return `
   <div class="panel" style="margin-bottom:18px;">
     <div class="panel-head"><h3>Billing Parties</h3><span class="meta">Who this case is invoiced to — each is settled independently</span></div>
@@ -2152,9 +2597,14 @@ function renderBillingPartiesPanel(c, context){
       ${parties.length===0 ? `<div class="empty-state">No billing parties added yet. Defaulting to ${c.client} for the full amount.</div>` : `
       <div class="scroll-x">
       <table>
-        <thead><tr><th>Entity</th><th>Role</th><th style="text-align:right;">Share of PDA</th>${showBanks?'<th>Collecting Bank</th><th>Remittance Bank</th>':''}<th></th></tr></thead>
+        <thead><tr><th>Entity</th><th>Role</th><th style="text-align:right;">Share of PDA</th><th>Currency</th>${showBanks?'<th>Collecting Bank</th><th>Remittance Bank</th>':''}${showMargin?'<th style="text-align:right;">Gross Margin</th>':''}<th></th></tr></thead>
         <tbody>
-          ${parties.map((bp,i)=>`
+          ${parties.map((bp,i)=>{
+            const partyCurrency = getBillingPartyCurrency(c, bp);
+            const bankOptions = getAgencyBankAccountsForCurrency(partyCurrency);
+            const currentBank = bankOptions.some(b=>b.label===bp.collectingBank) ? bp.collectingBank : getDefaultCollectingBank(partyCurrency);
+            const partyMargin = marginSummary?.byEntity?.[bp.id] ?? 0;
+            return `
             <tr>
               <td>
                 <input type="text" value="${bp.entity}" oninput="updateBillingPartyField('${c.id}',${i},'entity',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 8px;color:var(--text-hi);font-size:12.5px;font-weight:600;">
@@ -2165,20 +2615,35 @@ function renderBillingPartiesPanel(c, context){
               <td style="text-align:right;">
                 <input type="text" value="${bp.pdaShare}" oninput="updateBillingPartyField('${c.id}',${i},'pdaShare',this.value)" style="width:90px;text-align:right;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 8px;color:var(--navy);font-family:var(--mono);font-size:12.5px;font-weight:600;">
               </td>
+              <td>
+                <select onchange="updateBillingPartyField('${c.id}',${i},'currency',this.value)" style="width:88px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 6px;color:var(--text-mid);font-size:11.5px;">
+                  ${SUPPORTED_CURRENCIES.map(code=>`<option value="${code}" ${partyCurrency===code?'selected':''}>${code}</option>`).join('')}
+                </select>
+              </td>
               ${showBanks ? `
               <td>
                 <select onchange="updateBillingPartyField('${c.id}',${i},'collectingBank',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 6px;color:var(--text-mid);font-size:11.5px;">
-                  ${AGENCY_BANK_ACCOUNTS.map(b=>`<option value="${b}" ${bp.collectingBank===b?'selected':''}>${b}</option>`).join('')}
+                  ${bankOptions.map(b=>`<option value="${b.label}" ${currentBank===b.label?'selected':''}>${b.label}</option>`).join('')}
                 </select>
               </td>
               <td>
                 <input type="text" value="${bp.remittanceBank||''}" oninput="updateBillingPartyField('${c.id}',${i},'remittanceBank',this.value)" placeholder="Sender bank / treasury" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 8px;color:var(--text-mid);font-size:12px;">
               </td>
               ` : ''}
+              ${showMargin ? `<td class="mono" style="text-align:right;color:${partyMargin>=0?'var(--done)':'var(--red)'};">${fmtMoney(partyMargin)}</td>` : ''}
               <td><button class="btn btn-ghost btn-sm" onclick="removeBillingParty('${c.id}',${i})" title="Remove">${ICONS.x}</button></td>
             </tr>
-          `).join('')}
+          `;}).join('')}
         </tbody>
+        ${showMargin ? `
+        <tfoot>
+          <tr>
+            <td colspan="${showBanks?6:4}" style="padding:12px 14px;font-weight:800;color:var(--text-hi);border-top:1px solid var(--line);">Total Gross Margin</td>
+            <td class="mono" style="text-align:right;padding:12px 14px;font-weight:800;color:${marginSummary.total>=0?'var(--done)':'var(--red)'};border-top:1px solid var(--line);">${fmtMoney(marginSummary.total)}</td>
+            <td style="border-top:1px solid var(--line);"></td>
+          </tr>
+        </tfoot>
+        ` : ''}
       </table>
       </div>
       `}
@@ -2189,10 +2654,68 @@ function renderBillingPartiesPanel(c, context){
   `;
 }
 
+const SUPPORTED_CURRENCIES = ['USD','EUR','GBP','XOF','DZD'];
 const AGENCY_BANK_ACCOUNTS = [
-  'Citibank London — GBP Client Account', 'HSBC Piraeus — USD Owners Account',
-  'Deutsche Bank Geneva — USD Trading Account', 'Standard Chartered Dakar — XOF Local Account', '— Select bank —',
+  {label:'— Select bank —', currency:'ALL'},
+  {label:'HSBC Piraeus — USD Owners Account', currency:'USD'},
+  {label:'Deutsche Bank Geneva — USD Trading Account', currency:'USD'},
+  {label:'BNP Paribas Monaco — EUR Client Account', currency:'EUR'},
+  {label:'Citibank London — GBP Client Account', currency:'GBP'},
+  {label:'Standard Chartered Dakar — XOF Local Account', currency:'XOF'},
+  {label:"Banque Exterieure d'Algerie — DZD Collection Account", currency:'DZD'},
 ];
+
+function extractCurrencyCode(text){
+  const upper = String(text||'').toUpperCase();
+  return SUPPORTED_CURRENCIES.find(code=> upper.includes(code)) || null;
+}
+
+function getCaseCostCurrency(c){
+  return c.currency || 'USD';
+}
+
+function getCaseInvoiceCurrency(c){
+  const explicitPartyCurrency = (c.billingParties||[]).map(bp=>bp.currency).find(Boolean);
+  if(explicitPartyCurrency) return explicitPartyCurrency;
+  const noteCurrency = (c.billingInstructions||[]).map(n=>extractCurrencyCode(n.note)).find(Boolean);
+  return noteCurrency || 'USD';
+}
+
+function getBillingPartyCurrency(c, bp){
+  return bp.currency || getCaseInvoiceCurrency(c);
+}
+
+function getAgencyBankAccountsForCurrency(currency){
+  const matches = AGENCY_BANK_ACCOUNTS.filter(b=>b.currency===currency);
+  return [AGENCY_BANK_ACCOUNTS[0], ...(matches.length ? matches : AGENCY_BANK_ACCOUNTS.filter(b=>b.currency!=='ALL'))];
+}
+
+function getDefaultCollectingBank(currency){
+  return getAgencyBankAccountsForCurrency(currency)[1]?.label || AGENCY_BANK_ACCOUNTS[0].label;
+}
+
+function getCaseCurrencyOptions(c){
+  return [...new Set([getCaseCostCurrency(c), getCaseInvoiceCurrency(c), ...(c.billingParties||[]).map(bp=>bp.currency).filter(Boolean)])];
+}
+
+function isMultiCurrencyCase(c){
+  return getCaseCurrencyOptions(c).length > 1;
+}
+
+function getPdaGrossMarginSummary(c){
+  const lines = (STATE.pdaProforma && STATE.pdaProforma[c.id]) ? STATE.pdaProforma[c.id] : buildPdaLines(c).map(l=>({...l, proforma:l.amt}));
+  const totalCost = lines.reduce((sum,l)=>sum+(l.amt||0),0);
+  const totalRevenue = lines.reduce((sum,l)=>sum+(l.proforma||0),0);
+  const totalMargin = totalRevenue - totalCost;
+  const parties = c.billingParties || [];
+  const totalShare = parties.reduce((sum,bp)=>sum+(bp.pdaShare||0),0) || totalRevenue || 1;
+  const byEntity = {};
+  parties.forEach(bp=>{
+    const ratio = totalShare ? (bp.pdaShare||0) / totalShare : 0;
+    byEntity[bp.id] = Math.round(totalMargin * ratio);
+  });
+  return {total: totalMargin, byEntity};
+}
 
 function updateBillingPartyField(caseId, idx, field, value){
   const c = VESSELS.find(v=>v.id===caseId);
@@ -2200,6 +2723,9 @@ function updateBillingPartyField(caseId, idx, field, value){
   if(field==='pdaShare'){
     const n = parseFloat(String(value).replace(/[^\d.-]/g,''));
     c.billingParties[idx][field] = isNaN(n)?0:n;
+  } else if(field==='currency'){
+    c.billingParties[idx][field] = value;
+    c.billingParties[idx].collectingBank = getDefaultCollectingBank(value);
   } else {
     c.billingParties[idx][field] = value;
   }
@@ -2210,7 +2736,8 @@ function addBillingParty(caseId){
   const c = VESSELS.find(v=>v.id===caseId);
   if(!c) return;
   if(!c.billingParties) c.billingParties = [];
-  c.billingParties.push({id:'bp'+Date.now(), entity:'New entity', role:'Charterer', pdaShare:0, fundsReceived:0, collectingBank:AGENCY_BANK_ACCOUNTS[0], remittanceBank:''});
+  const currency = getCaseInvoiceCurrency(c);
+  c.billingParties.push({id:'bp'+Date.now(), entity:'New entity', role:'Charterer', pdaShare:0, fundsReceived:0, currency, collectingBank:getDefaultCollectingBank(currency), remittanceBank:''});
   render();
   showToast('Billing party added — a matching Prefunding panel now appears in Overview');
 }
@@ -2227,6 +2754,8 @@ function setPdaCostTab(key){ STATE.pdaCostTab = key; render(); }
 function renderPdaCostPartyTable(c, allLines, costTab){
   const lineItems = allLines.filter(l=>l.costParty===costTab);
   const partyLabel = COST_PARTIES.find(p=>p.key===costTab).label;
+  const showCurrency = isMultiCurrencyCase(c);
+  const currencyOptions = getCaseCurrencyOptions(c);
 
   const agencyFeeLine = allLines.find(l=>l.label==='Agency fee');
   const historicalFee = AGENT_FEE_HISTORY[c.subagent] || null;
@@ -2250,7 +2779,7 @@ function renderPdaCostPartyTable(c, allLines, costTab){
         <table>
           <thead><tr>
             <th>Concept</th><th style="text-align:right;">Agent PDA</th>
-            <th style="text-align:right;">Client Proforma</th><th>Remarks</th><th>Cost Party</th><th></th>
+            ${showCurrency?'<th>Currency</th>':''}<th style="text-align:right;">Client Proforma</th><th>Remarks</th><th>Cost Party</th><th></th>
           </tr></thead>
           <tbody>
             ${lineItems.map((l)=>{
@@ -2259,6 +2788,12 @@ function renderPdaCostPartyTable(c, allLines, costTab){
               <tr>
                 <td class="strong">${l.label}</td>
                 <td class="mono" style="text-align:right;">${fmtMoney(l.amt)}</td>
+                ${showCurrency ? `
+                <td>
+                  <select onchange="updatePdaLineCurrency('${c.id}',${i},this.value)" style="width:88px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 6px;color:var(--text-mid);font-size:11.5px;">
+                    ${currencyOptions.map(code=>`<option value="${code}" ${(l.currency||getCaseCostCurrency(c))===code?'selected':''}>${code}</option>`).join('')}
+                  </select>
+                </td>` : ''}
                 <td style="text-align:right;">
                   <input type="text" value="${l.proforma}" oninput="updatePdaProformaLine('${c.id}',${i},this.value)" style="width:90px;text-align:right;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 8px;color:var(--navy);font-family:var(--mono);font-size:12.5px;font-weight:600;">
                 </td>
@@ -2278,6 +2813,7 @@ function renderPdaCostPartyTable(c, allLines, costTab){
             <tr>
               <td style="padding:13px 14px;font-weight:800;color:var(--text-hi);border-top:1px solid var(--line);">Total — ${partyLabel}</td>
               <td class="mono" style="text-align:right;padding:13px 14px;font-weight:700;color:var(--text-low);border-top:1px solid var(--line);">${fmtMoney(totalPda)}</td>
+              ${showCurrency?'<td style="border-top:1px solid var(--line);"></td>':''}
               <td class="mono" style="text-align:right;padding:13px 14px;font-weight:800;color:var(--navy);border-top:1px solid var(--line);">${fmtMoney(totalProforma)}</td>
               <td colspan="3" style="border-top:1px solid var(--line);"></td>
             </tr>
@@ -2334,7 +2870,7 @@ function renderPdaCostPartyTable(c, allLines, costTab){
         <div class="panel-head"><h3>Client Version</h3></div>
         <div class="panel-body">
           <div style="font-size:12.5px;color:var(--text-low);margin-bottom:14px;">Exports the Client Proforma column — with remarks — into the NEW MARITIME PDA format, split by cost party, ready for review and sending.</div>
-          <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="showToast('NEW MARITIME PDA exported in client format — changes recorded in the system')">${ICONS.doc} Export NEW MARITIME PDA</button>
+          ${renderExportActionButtons(c.id, 'pda')}
         </div>
       </div>
     </div>
@@ -2352,13 +2888,19 @@ function updatePdaRemark(caseId, idx, value){
   STATE.pdaProforma[caseId][idx].remarks = value;
 }
 
+function updatePdaLineCurrency(caseId, idx, value){
+  STATE.pdaProforma[caseId][idx].currency = value;
+  render();
+}
+
 function updatePdaCostParty(caseId, idx, value){
   STATE.pdaProforma[caseId][idx].costParty = value;
   render();
 }
 
 function addPdaProformaLine(caseId, costParty){
-  STATE.pdaProforma[caseId].push({label:'Additional fee', amt:0, standardAmt:0, flagged:false, remarks:'', proforma:0, costParty: costParty || 'charterer'});
+  const c = VESSELS.find(v=>v.id===caseId);
+  STATE.pdaProforma[caseId].push({label:'Additional fee', amt:0, standardAmt:0, flagged:false, remarks:'', proforma:0, costParty: costParty || 'charterer', currency:getCaseCostCurrency(c)});
   render();
 }
 
@@ -2403,9 +2945,258 @@ function renderShipMap(c){
   </div>`;
 }
 
+function parseQuantityValue(text){
+  if(!text) return 0;
+  const numeric = parseFloat(String(text).replace(/,/g,'').replace(/[^\d.]/g,''));
+  return Number.isNaN(numeric) ? 0 : numeric;
+}
+
+function inferQuantityUnit(text){
+  const upper = String(text || '').toUpperCase();
+  if(upper.includes('BBLS')) return 'BBLS';
+  return 'MT';
+}
+
+function formatQuantityWithUnit(value, unit){
+  const amount = parseQuantityValue(value);
+  return `${amount.toLocaleString('en-US')} ${unit || inferQuantityUnit(value)}`;
+}
+
+function buildDefaultBlWorkspace(c){
+  const finalFigures = c.cargoes.map((cargo, idx)=>({
+    id:`parcel-${idx+1}`,
+    cargo:cargo.type,
+    quantity:cargo.qty,
+    unit:inferQuantityUnit(cargo.qty),
+  }));
+  const splitRules = finalFigures.length>1
+    ? finalFigures.map((figure, idx)=>({
+        id:`rule-${idx+1}`,
+        label:`BL ${idx+1}`,
+        sourceId:figure.id,
+        quantity:figure.quantity,
+        consignee:'To Order',
+        notifyParty:`${c.client} Operations Desk`,
+        marks:`Parcel ${idx+1}`,
+      }))
+    : [{
+        id:'rule-1',
+        label:'BL 1',
+        sourceId:finalFigures[0]?.id || 'parcel-1',
+        quantity:finalFigures[0]?.quantity || '0 MT',
+        consignee:'To Order',
+        notifyParty:`${c.client} Operations Desk`,
+        marks:'Full cargo',
+      }];
+
+  return {
+    baseLoaded:false,
+    finalLoaded:false,
+    shipper:`${c.principal} Trading`,
+    consignee:'To Order',
+    notifyParty:`${c.client} Operations Desk`,
+    cargoTerms:`${c.loadDischarge} at ${c.port}${c.terminal ? ` / ${c.terminal}` : ''}`,
+    splitInstruction: finalFigures.length>1 ? 'One BL per parcel / final figure source' : 'Single BL unless charterer instructs a split',
+    finalFigures,
+    splitRules,
+  };
+}
+
+function getBlWorkspace(c){
+  if(!STATE.blWorkspace) STATE.blWorkspace = {};
+  if(!STATE.blWorkspace[c.id]){
+    STATE.blWorkspace[c.id] = buildDefaultBlWorkspace(c);
+  }
+  return STATE.blWorkspace[c.id];
+}
+
+function updateBlField(caseId, field, value){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  ws[field] = value;
+  render();
+}
+
+function updateBlFigureField(caseId, idx, field, value){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  ws.finalFigures[idx][field] = value;
+  render();
+}
+
+function updateBlRuleField(caseId, idx, field, value){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  ws.splitRules[idx][field] = value;
+  render();
+}
+
+function addBlSplitRule(caseId){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  const firstFigure = ws.finalFigures[0] || {id:'parcel-1', quantity:'0 MT'};
+  ws.splitRules.push({
+    id:`rule-${Date.now()}`,
+    label:`BL ${ws.splitRules.length+1}`,
+    sourceId:firstFigure.id,
+    quantity:firstFigure.quantity,
+    consignee:'To Order',
+    notifyParty:ws.notifyParty,
+    marks:`Parcel ${ws.splitRules.length+1}`,
+  });
+  render();
+}
+
+function removeBlSplitRule(caseId, idx){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  if(ws.splitRules.length===1) return;
+  ws.splitRules.splice(idx,1);
+  render();
+}
+
+function regenerateBlSplitRules(caseId){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  ws.splitRules = ws.finalFigures.map((figure, idx)=>({
+    id:`rule-${Date.now()}-${idx}`,
+    label:`BL ${idx+1}`,
+    sourceId:figure.id,
+    quantity:figure.quantity,
+    consignee:'To Order',
+    notifyParty:ws.notifyParty,
+    marks:`Parcel ${idx+1}`,
+  }));
+  render();
+  showToast('Split rules rebuilt from final figures');
+}
+
+function simulateBlSourceLoad(caseId, sourceType){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  if(sourceType==='base'){
+    ws.baseLoaded = true;
+    showToast('Base instructions email parsed via OCR');
+  } else {
+    ws.finalLoaded = true;
+    showToast('Final quantities email parsed via OCR');
+  }
+  render();
+}
+
+function buildBlDrafts(c){
+  const ws = getBlWorkspace(c);
+  const figureMap = Object.fromEntries(ws.finalFigures.map(figure=>[figure.id, figure]));
+  const drafts = ws.splitRules.map((rule, idx)=>{
+    const figure = figureMap[rule.sourceId] || ws.finalFigures[0] || {cargo:c.cargoes[0]?.type || 'Cargo', quantity:'0 MT', unit:'MT'};
+    return {
+      index: idx + 1,
+      label: rule.label || `BL ${idx+1}`,
+      cargo: figure.cargo,
+      quantity: rule.quantity || figure.quantity,
+      unit: figure.unit,
+      shipper: ws.shipper,
+      consignee: rule.consignee || ws.consignee,
+      notifyParty: rule.notifyParty || ws.notifyParty,
+      marks: rule.marks || `Parcel ${idx+1}`,
+      sourceFigure: `${figure.cargo} / ${figure.quantity}`,
+    };
+  });
+
+  const finalTotal = ws.finalFigures.reduce((sum, figure)=>sum + parseQuantityValue(figure.quantity), 0);
+  const splitTotal = drafts.reduce((sum, draft)=>sum + parseQuantityValue(draft.quantity), 0);
+  return {
+    drafts,
+    finalTotal,
+    splitTotal,
+    totalsMatch: Math.abs(finalTotal - splitTotal) < 0.5,
+    unit: ws.finalFigures[0]?.unit || inferQuantityUnit(c.cargoes[0]?.qty),
+  };
+}
+
+function renderBlExportHtml(c, ws, blPack){
+  return `
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>${escapeHtml(c.id)} BL Package</title>
+    <style>
+      body{font-family:Arial,sans-serif;margin:26px;color:#1c2434;background:#fff;}
+      .header{margin-bottom:22px;padding-bottom:16px;border-bottom:2px solid #d8dee8;}
+      .header h1{margin:0 0 6px;font-size:24px;}
+      .header p{margin:0;color:#5f6d82;font-size:13px;}
+      .meta{margin-top:8px;font-size:12px;color:#6f7d92;}
+      .card{margin-top:18px;padding:18px;border:1px solid #d8dee8;border-radius:10px;page-break-inside:avoid;}
+      .card h2{margin:0 0 10px;font-size:17px;}
+      .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px;}
+      .field{padding:8px 10px;border:1px solid #eef3f8;border-radius:8px;background:#f8fafc;}
+      .field strong{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#6f7d92;margin-bottom:4px;}
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>Bill of Lading Package</h1>
+      <p>${escapeHtml(c.vessel)} · ${escapeHtml(c.id)} · ${escapeHtml(c.port)}${c.terminal ? ` / ${escapeHtml(c.terminal)}` : ''}</p>
+      <div class="meta">Generated ${escapeHtml(fmtDate(new Date().toISOString().slice(0,16).replace('T',' ')))} · ${blPack.drafts.length} BL draft${blPack.drafts.length===1?'':'s'}</div>
+    </div>
+    ${blPack.drafts.map(draft=>`
+      <div class="card">
+        <h2>${escapeHtml(draft.label)}</h2>
+        <div class="grid">
+          <div class="field"><strong>Shipper</strong>${escapeHtml(draft.shipper)}</div>
+          <div class="field"><strong>Consignee</strong>${escapeHtml(draft.consignee)}</div>
+          <div class="field"><strong>Notify Party</strong>${escapeHtml(draft.notifyParty)}</div>
+          <div class="field"><strong>Cargo</strong>${escapeHtml(draft.cargo)}</div>
+          <div class="field"><strong>Quantity</strong>${escapeHtml(draft.quantity)}</div>
+          <div class="field"><strong>Marks</strong>${escapeHtml(draft.marks)}</div>
+          <div class="field"><strong>Source Figure</strong>${escapeHtml(draft.sourceFigure)}</div>
+          <div class="field"><strong>Terms</strong>${escapeHtml(ws.cargoTerms)}</div>
+        </div>
+      </div>
+    `).join('')}
+  </body>
+  </html>
+  `;
+}
+
+function exportBlPackage(caseId, format){
+  const c = VESSELS.find(v=>v.id===caseId);
+  if(!c) return;
+  const ws = getBlWorkspace(c);
+  const blPack = buildBlDrafts(c);
+  const html = renderBlExportHtml(c, ws, blPack);
+  const fileBase = `${c.id}-${slugifyFilePart(c.vessel)}-bl-package`;
+  if(format==='word'){
+    downloadBlob(`${fileBase}.doc`, 'application/msword;charset=utf-8', html);
+    showToast('BL package exported to Word');
+    return;
+  }
+  const win = window.open('', '_blank');
+  if(!win){
+    showToast('Pop-up blocked — allow pop-ups to export PDF');
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(()=>{ win.print(); }, 250);
+  showToast('BL package ready to save as PDF');
+}
+
 /* ---- TAB 4: DOCUMENTS — SOF (OCR upload + Generate PDF) / BL (OCR upload for charterer instructions) ---- */
 function renderTabDocuments(c){
   const completedEvents = Math.round((c.sof/100) * SOF_EVENTS.length);
+  const ws = getBlWorkspace(c);
+  const blPack = buildBlDrafts(c);
   return `
   <div class="grid grid-2" style="gap:18px;align-items:start;">
     <div class="panel">
@@ -2445,22 +3236,96 @@ function renderTabDocuments(c){
       <div class="panel-head"><h3>BL Generator</h3></div>
       <div class="panel-body">
         <div class="section-label">Inputs</div>
-        <div class="upload-zone" style="cursor:pointer;margin-bottom:14px;" onclick="showToast('Charterer instructions parsed via OCR')">
-          ${ICONS.upload}
-          <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload Charterer Instructions</div>
-          <div style="margin-top:4px;">OCR extracts shipper, consignee, notify party and cargo terms</div>
+        <div class="grid grid-2" style="gap:12px;margin-bottom:14px;">
+          <div class="upload-zone" style="cursor:pointer;margin:0;" onclick="simulateBlSourceLoad('${c.id}','base')">
+            ${ICONS.upload}
+            <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload Base Instructions Email</div>
+            <div style="margin-top:4px;">OCR extracts shipper, consignee, notify party and cargo terms</div>
+            <div style="margin-top:8px;">${ws.baseLoaded ? '<span class="chip done"><span class="chip-dot"></span>Parsed</span>' : '<span class="chip pending">Pending</span>'}</div>
+          </div>
+          <div class="upload-zone" style="cursor:pointer;margin:0;" onclick="simulateBlSourceLoad('${c.id}','final')">
+            ${ICONS.upload}
+            <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload Final Figures Email</div>
+            <div style="margin-top:4px;">OCR extracts final surveyor quantities and parcel confirmations</div>
+            <div style="margin-top:8px;">${ws.finalLoaded ? '<span class="chip done"><span class="chip-dot"></span>Parsed</span>' : '<span class="chip pending">Pending</span>'}</div>
+          </div>
         </div>
-        <div class="field-grid" style="margin-bottom:18px;">
-          <div class="field"><label>Charterer Instructions</label><span class="val muted">Received — ${c.client}</span></div>
-          <div class="field"><label>Surveyor Figures</label><span class="val muted">${c.cargoes.map(cg=>cg.qty).join(' / ')}</span></div>
+
+        <div class="field-grid" style="margin-bottom:14px;">
+          <div class="field"><label>Shipper</label><input type="text" value="${ws.shipper}" onchange="updateBlField('${c.id}','shipper',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text-hi);font-size:13px;"></div>
+          <div class="field"><label>Consignee</label><input type="text" value="${ws.consignee}" onchange="updateBlField('${c.id}','consignee',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text-hi);font-size:13px;"></div>
+          <div class="field"><label>Notify Party</label><input type="text" value="${ws.notifyParty}" onchange="updateBlField('${c.id}','notifyParty',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text-hi);font-size:13px;"></div>
+          <div class="field"><label>Cargo Terms</label><input type="text" value="${ws.cargoTerms}" onchange="updateBlField('${c.id}','cargoTerms',this.value)" style="width:100%;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:8px 10px;color:var(--text-hi);font-size:13px;"></div>
         </div>
+
+        <div class="section-label">Final Figures</div>
+        <div class="scroll-x" style="margin-bottom:14px;">
+          <table>
+            <thead><tr><th>Parcel</th><th>Cargo</th><th>Final Quantity</th></tr></thead>
+            <tbody>
+              ${ws.finalFigures.map((figure, idx)=>`
+                <tr>
+                  <td class="strong">Parcel ${idx+1}</td>
+                  <td>${figure.cargo}</td>
+                  <td><input type="text" value="${figure.quantity}" onchange="updateBlFigureField('${c.id}',${idx},'quantity',this.value)" style="width:120px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--navy);font-family:var(--mono);font-size:12.5px;font-weight:600;"></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="section-label">Split Instructions</div>
+        <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <button class="btn btn-ghost btn-sm" onclick="regenerateBlSplitRules('${c.id}')">${ICONS.check} Auto-build from final figures</button>
+          <button class="btn btn-ghost btn-sm" onclick="addBlSplitRule('${c.id}')">${ICONS.plusSmall} Add BL rule</button>
+        </div>
+        <input type="text" value="${ws.splitInstruction}" onchange="updateBlField('${c.id}','splitInstruction',this.value)" placeholder="e.g. split 60/40 between receivers or one BL per parcel" style="width:100%;margin-bottom:12px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:9px 11px;color:var(--text-hi);font-size:12.5px;">
+
+        <div class="scroll-x" style="margin-bottom:14px;">
+          <table>
+            <thead><tr><th>BL</th><th>Based On</th><th>Quantity</th><th>Consignee</th><th>Notify Party</th><th>Marks</th><th></th></tr></thead>
+            <tbody>
+              ${ws.splitRules.map((rule, idx)=>`
+                <tr>
+                  <td><input type="text" value="${rule.label}" onchange="updateBlRuleField('${c.id}',${idx},'label',this.value)" style="width:90px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--text-hi);font-size:12px;"></td>
+                  <td>
+                    <select onchange="updateBlRuleField('${c.id}',${idx},'sourceId',this.value)" style="background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--text-mid);font-size:12px;">
+                      ${ws.finalFigures.map(figure=>`<option value="${figure.id}" ${rule.sourceId===figure.id?'selected':''}>${figure.cargo} / ${figure.quantity}</option>`).join('')}
+                    </select>
+                  </td>
+                  <td><input type="text" value="${rule.quantity}" onchange="updateBlRuleField('${c.id}',${idx},'quantity',this.value)" style="width:110px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--navy);font-family:var(--mono);font-size:12px;"></td>
+                  <td><input type="text" value="${rule.consignee}" onchange="updateBlRuleField('${c.id}',${idx},'consignee',this.value)" style="width:120px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--text-hi);font-size:12px;"></td>
+                  <td><input type="text" value="${rule.notifyParty}" onchange="updateBlRuleField('${c.id}',${idx},'notifyParty',this.value)" style="width:130px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--text-hi);font-size:12px;"></td>
+                  <td><input type="text" value="${rule.marks}" onchange="updateBlRuleField('${c.id}',${idx},'marks',this.value)" style="width:100px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:var(--text-hi);font-size:12px;"></td>
+                  <td><button class="btn btn-ghost btn-sm" onclick="removeBlSplitRule('${c.id}',${idx})">${ICONS.x}</button></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        ${blPack.totalsMatch
+          ? `<div class="alert-banner g" style="margin-bottom:14px;">${ICONS.check} Split rules reconcile with final figures: ${formatQuantityWithUnit(blPack.splitTotal, blPack.unit)}</div>`
+          : `<div class="alert-banner r" style="margin-bottom:14px;">${ICONS.alert} Split rules total ${formatQuantityWithUnit(blPack.splitTotal, blPack.unit)} but final figures total ${formatQuantityWithUnit(blPack.finalTotal, blPack.unit)} — review before generating BLs.</div>`
+        }
+
         <div class="section-label">Output</div>
         <div style="display:flex;flex-direction:column;gap:10px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--bg-panel-alt);border-radius:8px;border:1px solid var(--line-soft);">
-            <div style="font-size:13px;font-weight:600;color:var(--text-hi);">Draft BL</div>
+          ${blPack.drafts.map(draft=>`
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;padding:12px 14px;background:var(--bg-panel-alt);border-radius:8px;border:1px solid var(--line-soft);gap:16px;">
+            <div>
+              <div style="font-size:13px;font-weight:600;color:var(--text-hi);">${draft.label}</div>
+              <div style="font-size:11.5px;color:var(--text-low);margin-top:3px;">${draft.cargo} · ${draft.quantity}</div>
+              <div style="font-size:11.5px;color:var(--text-low);margin-top:3px;">Consignee: ${draft.consignee}</div>
+              <div style="font-size:11.5px;color:var(--text-low);margin-top:3px;">Source: ${draft.sourceFigure}</div>
+            </div>
             <span class="chip pending">Review required</span>
           </div>
-          <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="showToast('Bill of Lading generated as PDF')">${ICONS.doc} Generate PDF</button>
+          `).join('')}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary" style="justify-content:center;" onclick="exportBlPackage('${c.id}','pdf')">${ICONS.doc} Generate BL Package PDF</button>
+            <button class="btn btn-ghost" style="justify-content:center;" onclick="exportBlPackage('${c.id}','word')">${ICONS.doc} Export BL Package Word</button>
+          </div>
         </div>
       </div>
     </div>
@@ -2480,20 +3345,7 @@ function renderTabFDA(c){
     </div>`;
   }
 
-  if(!STATE.fdaProforma) STATE.fdaProforma = {};
-  if(!STATE.fdaProforma[c.id]){
-    const pdaLines = buildPdaLines(c);
-    const variancePattern = [1.00, 1.08, 1.00, 1.00, 1.15, 1.00, 1.0];
-    let running = 0;
-    const lines = pdaLines.map((l,i)=>{
-      let fdaAmt = Math.round(l.amt * (variancePattern[i]||1));
-      running += fdaAmt;
-      return {...l, pdaAmt:l.amt, fdaAmt};
-    });
-    lines[lines.length-1].fdaAmt += (c.fda - running);
-    STATE.fdaProforma[c.id] = lines.map(l=>({...l, proforma:l.fdaAmt}));
-  }
-  const allLines = STATE.fdaProforma[c.id];
+  const allLines = getFdaWorkingLines(c);
   const costTab = STATE.fdaCostTab || 'charterer';
 
   return `
@@ -2634,21 +3486,71 @@ function moveVoucher(caseId, idx, dir){
   render();
 }
 
+const VOUCHER_MATCH_RULES = {
+  'Port dues':['port dues','port due'],
+  'Agency fee':['agency fee'],
+  'Launch':['launch'],
+  'Customs':['customs','stamp duty'],
+  'Tug':['tug'],
+  'Pilotage':['pilotage','pilot'],
+  'Other / miscellaneous':[],
+};
+
+function isVoucherRequiredForLabel(label){
+  return !['Agency fee','Other / miscellaneous'].includes(label);
+}
+
+function getVoucherCoverageSummary(c, allLines){
+  const vouchers = c.vouchers || [];
+  const matchedVoucherIds = new Set();
+  const byLabel = {};
+
+  allLines.forEach(line=>{
+    const keywords = VOUCHER_MATCH_RULES[line.label] || [];
+    const matched = vouchers.filter(v=>{
+      const haystack = `${v.description || ''} ${v.note || ''}`.toLowerCase();
+      const ok = keywords.some(keyword=>haystack.includes(keyword));
+      if(ok) matchedVoucherIds.add(v.id);
+      return ok;
+    });
+    const total = matched.reduce((sum,v)=>sum+(v.amount||0),0);
+    const fdaAmount = line.fdaAmt ?? line.amt ?? 0;
+    byLabel[line.label] = {
+      total,
+      matched,
+      missing: isVoucherRequiredForLabel(line.label) && fdaAmount > 0 && matched.length===0,
+      variance: total - fdaAmount,
+    };
+  });
+
+  return {
+    byLabel,
+    total: vouchers.reduce((sum,v)=>sum+(v.amount||0),0),
+    unmatchedVouchers: vouchers.filter(v=>!matchedVoucherIds.has(v.id)),
+  };
+}
+
 function renderFdaCostPartyTable(c, allLines, costTab){
   const lineItems = allLines.filter(l=>l.costParty===costTab);
   const partyLabel = COST_PARTIES.find(p=>p.key===costTab).label;
+  const showCurrency = isMultiCurrencyCase(c);
+  const currencyOptions = getCaseCurrencyOptions(c);
+  const voucherCoverage = getVoucherCoverageSummary(c, allLines);
 
   const flaggedLines = lineItems.filter(l=>Math.abs(l.fdaAmt-l.pdaAmt)>=50);
-  const allFlagged = allLines.filter(l=>Math.abs(l.fdaAmt-l.pdaAmt)>=50);
   const variance = c.fda - c.pda;
   const totalPdaParty = lineItems.reduce((s,l)=>s+l.pdaAmt,0);
   const totalFdaParty = lineItems.reduce((s,l)=>s+l.fdaAmt,0);
   const totalProforma = lineItems.reduce((s,l)=>s+(l.proforma||0),0);
   const partyVariance = totalFdaParty - totalPdaParty;
+  const partyMissingSupport = lineItems.filter(l=>voucherCoverage.byLabel[l.label]?.missing);
+  const partyVoucherVariance = lineItems.filter(l=>{
+    const coverage = voucherCoverage.byLabel[l.label];
+    return coverage && !coverage.missing && isVoucherRequiredForLabel(l.label) && Math.abs(coverage.variance) >= 100;
+  });
 
-  // Voucher cross-check: do the supporting vouchers add up to what the local agent invoiced? (whole-case figure, shown on every tab)
   const agentInvoiced = c.fda;
-  const voucherTotal = Math.round(agentInvoiced * (c.pdaFlag ? 0.954 : 0.998));
+  const voucherTotal = voucherCoverage.total;
   const voucherDiff = agentInvoiced - voucherTotal;
   const voucherMismatch = Math.abs(voucherDiff) >= 100;
 
@@ -2661,18 +3563,29 @@ function renderFdaCostPartyTable(c, allLines, costTab){
         <div class="scroll-x">
         <table>
           <thead><tr>
-            <th>Concept</th><th style="text-align:right;">PDA (initial)</th><th style="text-align:right;">Agent FDA</th>
-            <th style="text-align:right;">Client Proforma</th><th>Remarks</th><th>Cost Party</th>
+            <th>Concept</th><th style="text-align:right;">PDA (initial)</th><th style="text-align:right;">Agent FDA</th><th style="text-align:right;">Variance</th>
+            ${showCurrency?'<th>Currency</th>':''}<th>Voucher Support</th><th style="text-align:right;">Client Proforma</th><th>Remarks</th><th>Cost Party</th>
           </tr></thead>
           <tbody>
             ${lineItems.map((l)=>{
               const i = allLines.indexOf(l);
               const v = l.fdaAmt - l.pdaAmt;
+              const coverage = voucherCoverage.byLabel[l.label];
               return `
               <tr>
                 <td class="strong">${l.label}</td>
                 <td class="mono" style="text-align:right;color:var(--text-low);">${fmtMoney(l.pdaAmt)}</td>
                 <td class="mono" style="text-align:right;${v!==0?`color:${v>0?'var(--red)':'var(--done)'};`:''}">${fmtMoney(l.fdaAmt)}</td>
+                <td class="mono" style="text-align:right;color:${v>0?'var(--red)':v<0?'var(--done)':'var(--text-mid)'};">${v>0?'+':''}${fmtMoney(v)}</td>
+                ${showCurrency ? `
+                <td>
+                  <select onchange="updateFdaLineCurrency('${c.id}',${i},this.value)" style="width:88px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 6px;color:var(--text-mid);font-size:11.5px;">
+                    ${currencyOptions.map(code=>`<option value="${code}" ${(l.currency||getCaseCostCurrency(c))===code?'selected':''}>${code}</option>`).join('')}
+                  </select>
+                </td>` : ''}
+                <td style="font-size:11.5px;color:${coverage?.missing?'var(--red)':Math.abs(coverage?.variance||0)>=100?'var(--amber)':'var(--text-mid)'};">
+                  ${!isVoucherRequiredForLabel(l.label) ? 'Not required' : coverage?.missing ? 'Missing' : `${fmtMoney(coverage.total)}${coverage.matched[0]?.currency?` ${coverage.matched[0].currency}`:''}`}
+                </td>
                 <td style="text-align:right;">
                   <input type="text" value="${l.proforma}" oninput="updateFdaProformaLine('${c.id}',${i},this.value)" style="width:90px;text-align:right;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:5px;padding:5px 8px;color:var(--navy);font-family:var(--mono);font-size:12.5px;font-weight:600;">
                 </td>
@@ -2692,6 +3605,9 @@ function renderFdaCostPartyTable(c, allLines, costTab){
               <td style="padding:13px 14px;font-weight:800;color:var(--text-hi);border-top:1px solid var(--line);">Total — ${partyLabel}</td>
               <td class="mono" style="text-align:right;padding:13px 14px;font-weight:700;color:var(--text-low);border-top:1px solid var(--line);">${fmtMoney(totalPdaParty)}</td>
               <td class="mono" style="text-align:right;padding:13px 14px;font-weight:800;color:${partyVariance>0?'var(--red)':'var(--done)'};border-top:1px solid var(--line);">${fmtMoney(totalFdaParty)}</td>
+              <td class="mono" style="text-align:right;padding:13px 14px;font-weight:800;color:${partyVariance>0?'var(--red)':partyVariance<0?'var(--done)':'var(--text-mid)'};border-top:1px solid var(--line);">${partyVariance>0?'+':''}${fmtMoney(partyVariance)}</td>
+              ${showCurrency?'<td style="border-top:1px solid var(--line);"></td>':''}
+              <td style="border-top:1px solid var(--line);"></td>
               <td class="mono" style="text-align:right;padding:13px 14px;font-weight:800;color:var(--navy);border-top:1px solid var(--line);">${fmtMoney(totalProforma)}</td>
               <td colspan="2" style="border-top:1px solid var(--line);"></td>
             </tr>
@@ -2710,11 +3626,15 @@ function renderFdaCostPartyTable(c, allLines, costTab){
           <div class="field-grid" style="margin-bottom:12px;">
             <div class="field"><label>Agent Invoiced (FDA)</label><span class="val">${fmtMoney(agentInvoiced)}</span></div>
             <div class="field"><label>Vouchers on File</label><span class="val" style="color:${voucherMismatch?'var(--red)':'var(--text-hi)'};">${fmtMoney(voucherTotal)}</span></div>
+            <div class="field"><label>Missing Support</label><span class="val" style="color:${partyMissingSupport.length?'var(--red)':'var(--done)'};">${partyMissingSupport.length}</span></div>
           </div>
           ${voucherMismatch
             ? `<div class="alert-banner r">${ICONS.alert} Voucher discrepancy of ${fmtMoney(Math.abs(voucherDiff))} — supporting vouchers do not match what the agent invoiced. Raise with ${c.subagent} before paying.</div>`
             : `<div class="alert-banner g">${ICONS.check} Vouchers on file match the agent's invoice</div>`
           }
+          ${partyMissingSupport.length ? `<div class="alert-banner r" style="margin-top:12px;">${ICONS.alert} Missing voucher support for: ${partyMissingSupport.map(l=>l.label).join(', ')}</div>` : ''}
+          ${partyVoucherVariance.length ? `<div class="alert-banner o" style="margin-top:12px;">${ICONS.alert} Voucher-backed totals still differ from FDA on: ${partyVoucherVariance.map(l=>l.label).join(', ')}</div>` : ''}
+          ${voucherCoverage.unmatchedVouchers.length ? `<div style="font-size:11px;color:var(--text-low);margin-top:10px;">Unmatched vouchers on file: ${voucherCoverage.unmatchedVouchers.map(v=>v.description).join('; ')}</div>` : ''}
         </div>
       </div>
 
@@ -2725,6 +3645,7 @@ function renderFdaCostPartyTable(c, allLines, costTab){
         <div class="panel-body">
           <div class="bar-row"><span class="label">Initial PDA</span><div class="bar-track"><div class="bar-fill" style="width:${totalPdaParty?Math.round((totalPdaParty/Math.max(totalPdaParty,totalFdaParty))*100):0}%;background:var(--text-low);"></div></div><span class="value">${fmtMoney(totalPdaParty)}</span></div>
           <div class="bar-row"><span class="label">Final FDA</span><div class="bar-track"><div class="bar-fill" style="width:${totalFdaParty?Math.round((totalFdaParty/Math.max(totalPdaParty,totalFdaParty))*100):0}%;background:${partyVariance>0?'var(--red)':'var(--done)'};"></div></div><span class="value">${fmtMoney(totalFdaParty)}</span></div>
+          <div class="bar-row"><span class="label">Variance vs PDA</span><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.abs(partyVariance)/Math.max(totalPdaParty,1)*100)}%;background:${partyVariance>0?'var(--red)':partyVariance<0?'var(--done)':'var(--steel)'};"></div></div><span class="value">${partyVariance>0?'+':''}${fmtMoney(partyVariance)}</span></div>
           ${flaggedLines.length ? `<div class="alert-banner ${partyVariance>0?'r':'y'}" style="margin-top:14px;">${ICONS.alert} ${flaggedLines.length} line item${flaggedLines.length>1?'s':''} with a material difference: ${flaggedLines.map(l=>l.label).join(', ')}</div>` : `<div class="alert-banner g">${ICONS.check} No material per-line differences in ${partyLabel}</div>`}
         </div>
       </div>
@@ -2754,7 +3675,7 @@ function renderFdaCostPartyTable(c, allLines, costTab){
         <div class="panel-head"><h3>Client Version</h3></div>
         <div class="panel-body">
           <div style="font-size:12.5px;color:var(--text-low);margin-bottom:14px;">Exports the Client Proforma column — with remarks — into the final NEW MARITIME FDA, split by cost party.</div>
-          <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="showToast('NEW MARITIME FDA exported in client format')">${ICONS.doc} Export NEW MARITIME FDA</button>
+          ${renderExportActionButtons(c.id, 'fda')}
         </div>
       </div>
     </div>
@@ -2770,12 +3691,17 @@ function updateFdaProformaLine(caseId, idx, value){
 function updateFdaRemark(caseId, idx, value){
   STATE.fdaProforma[caseId][idx].remarks = value;
 }
+function updateFdaLineCurrency(caseId, idx, value){
+  STATE.fdaProforma[caseId][idx].currency = value;
+  render();
+}
 function updateFdaCostParty(caseId, idx, value){
   STATE.fdaProforma[caseId][idx].costParty = value;
   render();
 }
 function addFdaProformaLine(caseId, costParty){
-  STATE.fdaProforma[caseId].push({label:'Additional fee', amt:0, pdaAmt:0, fdaAmt:0, remarks:'', proforma:0, costParty: costParty || 'charterer'});
+  const c = VESSELS.find(v=>v.id===caseId);
+  STATE.fdaProforma[caseId].push({label:'Additional fee', amt:0, pdaAmt:0, fdaAmt:0, remarks:'', proforma:0, costParty: costParty || 'charterer', currency:getCaseCostCurrency(c)});
   render();
 }
 
@@ -2928,7 +3854,9 @@ function renderAgentsSection(){
       <div class="panel-head"><h3>${port}</h3><span class="meta">${agents.length} registered agent${agents.length===1?'':'s'}</span></div>
       <div class="panel-body">
         ${agents.length===0 ? `<div class="empty-state">No agents registered at this port yet.</div>` :
-        agents.map((a,idx)=>`
+        agents.map((a,idx)=>{
+          const readiness = getAgentFdaReadinessStats(a.name);
+          return `
           <div class="panel" style="margin-bottom:14px;background:var(--bg-panel-alt);cursor:pointer;" onclick='openAgentDetail(${idx}, ${JSON.stringify(port)})'>
             <div class="panel-body">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;">
@@ -2943,11 +3871,12 @@ function renderAgentsSection(){
                 <div class="field"><label>Banking</label><span class="val muted">Verified</span></div>
                 <div class="field"><label>Issues logged</label><span class="val" style="color:${a.issues>2?'var(--red)':'var(--text-mid)'};">${a.issues}</span></div>
                 <div class="field"><label>PDA/FDA Variance</label><span class="val" style="color:${a.issues>2?'var(--amber)':'var(--done)'};">${a.issues} cases</span></div>
+                <div class="field"><label>FDA Readiness</label><span class="val" style="color:${readiness.avgDays!=null?'var(--navy)':'var(--text-low)'};">${fmtFdaReadiness(readiness.avgDays)}</span></div>
               </div>
               <div style="font-size:11px;color:var(--text-low);margin-top:10px;">Click to see every case, agency fee, operation, product and quantity</div>
             </div>
           </div>
-        `).join('')}
+        `;}).join('')}
       </div>
     </div>
   </div>
@@ -2968,19 +3897,57 @@ function openAgentDetail(idx, port){
 }
 
 /* ---- Port Tariffs: reference fee schedules used to cross-check agents' PDA/FDA submissions ---- */
-// Shared table renderer: every case for a client or agent, with Agency Fee, Operation, Product and Quantity
+function getTimeValue(s){
+  if(!s) return null;
+  const value = new Date(s.replace(' ','T')).getTime();
+  return Number.isNaN(value) ? null : value;
+}
+
+function getFdaAvailabilityDate(v){
+  if(v.fda==null || !v.ats) return null;
+  const atsTime = getTimeValue(v.ats);
+  if(atsTime==null) return null;
+  const noteSources = [...(v.handoverNotes||[]), ...(v.billingInstructions||[])];
+  const matches = noteSources
+    .filter(n=>n && n.note && /fda/i.test(n.note))
+    .map(n=> getTimeValue(n.date))
+    .filter(ts=> ts!=null && ts>=atsTime)
+    .sort((a,b)=>a-b);
+  return matches.length ? matches[0] : null;
+}
+
+function getAgentFdaReadinessStats(agentName){
+  const samples = VESSELS
+    .filter(v=>v.subagent===agentName)
+    .map(v=>{
+      const availableAt = getFdaAvailabilityDate(v);
+      const atsTime = getTimeValue(v.ats);
+      if(availableAt==null || atsTime==null) return null;
+      return (availableAt - atsTime) / 864e5;
+    })
+    .filter(days=> days!=null && days>=0);
+  const avgDays = samples.length ? samples.reduce((sum,days)=>sum+days,0) / samples.length : null;
+  return {avgDays, samplesCount:samples.length};
+}
+
+function fmtFdaReadiness(avgDays){
+  return avgDays==null ? '—' : `${avgDays.toFixed(1)} d`;
+}
+
+// Shared table renderer: every case for a client or agent, with Agency Fee, Terminal, Operation, Product and Quantity
 function renderCaseHistoryTable(cases){
   if(!cases.length) return `<div class="empty-state">No cases logged.</div>`;
   return `
   <div class="scroll-x">
   <table>
-    <thead><tr><th>Case</th><th>Vessel</th><th>Port</th><th>Operation</th><th>Product</th><th>Quantity</th><th style="text-align:right;">Agency Fee</th><th>Status</th></tr></thead>
+    <thead><tr><th>Case</th><th>Vessel</th><th>Port</th><th>Terminal</th><th>Operation</th><th>Product</th><th>Quantity</th><th style="text-align:right;">Agency Fee</th><th>Status</th></tr></thead>
     <tbody>
       ${cases.map(v=>`
         <tr onclick="closeModal();openCase('${v.id}')">
           <td class="mono strong">${v.id}</td>
           <td>${v.vessel}</td>
           <td>${v.port}</td>
+          <td>${v.terminal || '—'}</td>
           <td>${v.loadDischarge}</td>
           <td>${v.cargoes.map(cg=>cg.type).join(' / ')}</td>
           <td class="mono">${v.cargoes.map(cg=>cg.qty).join(' / ')}</td>
@@ -2995,6 +3962,7 @@ function renderCaseHistoryTable(cases){
 
 function renderAgentDetailModal(a, port){
   const relatedCases = VESSELS.filter(v=>v.subagent===a.name || v.port===port);
+  const readiness = getAgentFdaReadinessStats(a.name);
   const totalFees = relatedCases.reduce((s,v)=>s+v.agencyFee,0);
   return `
   <div class="modal-overlay" onclick="if(event.target===this) closeModal()">
@@ -3011,9 +3979,12 @@ function renderAgentDetailModal(a, port){
           <div class="field"><label>Country</label><span class="val muted">${PORT_COUNTRY[port]||'—'}</span></div>
           <div class="field"><label>Total cases</label><span class="val">${relatedCases.length}</span></div>
           <div class="field"><label>Total Agency Fees</label><span class="val accent">${fmtMoney(totalFees)}</span></div>
+          <div class="field"><label>FDA Readiness</label><span class="val" style="color:${readiness.avgDays!=null?'var(--navy)':'var(--text-low)'};">${fmtFdaReadiness(readiness.avgDays)}</span></div>
+          <div class="field"><label>Readiness samples</label><span class="val muted">${readiness.samplesCount || 0} completed FDA cycle${readiness.samplesCount===1?'':'s'}</span></div>
         </div>
         <div class="section-label">Performance</div>
         <div class="bar-row"><span class="label">PDA/FDA variance</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(10,100-a.issues*18)}%;background:${a.issues>2?'var(--amber)':'var(--done)'};"></div></div><span class="value">${a.issues} cases</span></div>
+        <div class="bar-row"><span class="label">FDA readiness</span><div class="bar-track"><div class="bar-fill" style="width:${readiness.avgDays==null?18:Math.max(18,100-Math.min(readiness.avgDays,5)*18)}%;background:${readiness.avgDays!=null && readiness.avgDays<=1?'var(--done)':'var(--steel)'};"></div></div><span class="value">${readiness.avgDays==null?'No completed FDA cycle':`${fmtFdaReadiness(readiness.avgDays)} avg`}</span></div>
 
         <div class="section-label">Notes & Issues Log</div>
         <div style="display:flex;flex-direction:column;gap:8px;">
@@ -3096,24 +4067,37 @@ function renderIntelligence(){
 function setIntelSection(s){ STATE.intelSection=s; render(); }
 
 /* ---- Port Statistics: choose port, operation, cargo, quantity → see stats + number of calls behind the figures ---- */
-function renderPortStatistics(){
-  const sel = STATE.portStatsFilter || {port:'Takoradi', operation:'All', cargo:'All', quantity:'All'};
-  const operations = ['All','Loading','Discharging'];
-  const cargoTypes = ['All','Crude Oil','Refined Products','Bauxite','Iron Ore','Cocoa Beans','LPG','Gasoline','Jet A1'];
-  const quantityBands = ['All','0–20,000 MT','20,000–50,000 MT','50,000+ MT'];
-
-  // derive a deterministic-looking stat set from the selection so different choices show different numbers
+function computePortStatisticsMetrics(sel){
   const seed = (sel.port.length*7 + sel.operation.length*3 + sel.cargo.length*5 + (sel.quantity||'All').length*2) % 40;
   const callsCounted = 6 + (seed % 9);
-  const fdaAverage = (c=>c)(28400 + seed*410);
-  const opsWindow = (18 + seed/2);
+  const fdaAverage = 28400 + seed*410;
+  const opsWindow = 18 + seed/2;
   const eospToPob = (3.4 + seed/20).toFixed(1);
   const pobToAllFast = (2.1 + seed/25).toFixed(1);
   const allFastToOps = (0.7 + seed/60).toFixed(1);
   const opsToSailing = (2.8 + seed/30).toFixed(1);
   const turnaround = (parseFloat(eospToPob) + parseFloat(pobToAllFast) + parseFloat(allFastToOps) + opsWindow + parseFloat(opsToSailing)).toFixed(1);
   const berthedPct = Math.min(92, 55 + seed);
-  const rate = (5800 + seed*95);
+  const rate = 5800 + seed*95;
+  return {seed, callsCounted, fdaAverage, opsWindow, eospToPob, pobToAllFast, allFastToOps, opsToSailing, turnaround, berthedPct, rate};
+}
+
+function renderIntelExportButtons(type){
+  const label = type==='portstats' ? 'Port Statistics' : 'Intelligence Report';
+  return `
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <button class="btn btn-primary btn-sm" onclick="${type==='portstats' ? `exportPortStatistics('pdf')` : `exportIntelligenceReport('pdf')`}">${ICONS.doc} Export PDF</button>
+    <button class="btn btn-ghost btn-sm" onclick="${type==='portstats' ? `exportPortStatistics('excel')` : `exportIntelligenceReport('excel')`}">${ICONS.doc} Export Excel</button>
+  </div>
+  `;
+}
+
+function renderPortStatistics(){
+  const sel = STATE.portStatsFilter || {port:'Takoradi', operation:'All', cargo:'All', quantity:'All'};
+  const operations = ['All','Loading','Discharging'];
+  const cargoTypes = ['All','Crude Oil','Refined Products','Bauxite','Iron Ore','Cocoa Beans','LPG','Gasoline','Jet A1'];
+  const quantityBands = ['All','0–20,000 MT','20,000–50,000 MT','50,000+ MT'];
+  const {callsCounted, fdaAverage, eospToPob, pobToAllFast, allFastToOps, opsToSailing, turnaround, berthedPct, rate} = computePortStatisticsMetrics(sel);
 
   return `
   <div class="panel" style="margin-bottom:18px;">
@@ -3150,7 +4134,7 @@ function renderPortStatistics(){
 
   <div class="view-header" style="margin-bottom:14px;align-items:center;">
     <div class="section-label" style="margin:0;flex:1;">Results — ${sel.port} · ${sel.operation} · ${sel.cargo} · ${sel.quantity||'All'} <span style="font-family:var(--mono);color:var(--text-low);font-weight:500;">(${callsCounted} calls counted)</span></div>
-    <button class="btn btn-primary btn-sm" onclick="showToast('Port Statistics exported as PDF — ${sel.port} / ${sel.operation} / ${sel.cargo}')">${ICONS.doc} Export to PDF</button>
+    ${renderIntelExportButtons('portstats')}
   </div>
   <div class="grid grid-4" style="margin-bottom:8px;">
     <div class="kpi">
@@ -3200,13 +4184,242 @@ function setPortStatsFilter(key, value){
 }
 
 /* ---- Intelligence Report: report header + tracker of which ports' line-ups have been received (green + timestamp) ---- */
+function ensureIntelWorkbookState(){
+  if(!STATE.intelWorkbook) STATE.intelWorkbook = {};
+  const loaded = STATE.intelReportsLoaded || {};
+  Object.entries(loaded).forEach(([port, receivedAt])=>{
+    if(!STATE.intelWorkbook[port]){
+      STATE.intelWorkbook[port] = {receivedAt, sourceFile:'Manual update'};
+    }
+  });
+}
+
+function getIntelCoverageSummary(){
+  const loaded = STATE.intelReportsLoaded || {};
+  const receivedPorts = INTEL_REPORT_PORTS.filter(port=>loaded[port]);
+  const missingPorts = INTEL_REPORT_PORTS.filter(port=>!loaded[port]);
+  return {
+    receivedPorts,
+    missingPorts,
+    receivedCount: receivedPorts.length,
+    missingCount: missingPorts.length,
+    completionPct: Math.round((receivedPorts.length / INTEL_REPORT_PORTS.length) * 100),
+  };
+}
+
+function getIntelWorkbookRows(){
+  ensureIntelWorkbookState();
+  return INTEL_REPORT_PORTS.map(port=>{
+    const workbookRow = STATE.intelWorkbook[port] || {};
+    const receivedAt = workbookRow.receivedAt || STATE.intelReportsLoaded?.[port] || null;
+    return {
+      port,
+      status: receivedAt ? 'Received' : 'Missing',
+      receivedAt,
+      sourceFile: workbookRow.sourceFile || (receivedAt ? 'Manual update' : 'Pending'),
+    };
+  });
+}
+
+function buildPortStatisticsExportData(){
+  const sel = STATE.portStatsFilter || {port:'Takoradi', operation:'All', cargo:'All', quantity:'All'};
+  const metrics = computePortStatisticsMetrics(sel);
+  return {
+    title:'Port Statistics',
+    subtitle:`${sel.port} · ${sel.operation} · ${sel.cargo} · ${sel.quantity || 'All'}`,
+    fileBase:`port-statistics-${slugifyFilePart([sel.port, sel.operation, sel.cargo, sel.quantity || 'all'].join('-'))}`,
+    generatedAt: fmtDate('2026-07-20 09:00'),
+    rows:[
+      ['Port', sel.port],
+      ['Operation', sel.operation],
+      ['Cargo', sel.cargo],
+      ['Quantity band', sel.quantity || 'All'],
+      ['Calls counted', String(metrics.callsCounted)],
+      ['FDA Average', fmtMoney(metrics.fdaAverage)],
+      ['Turnaround (EOSP → COSP)', `${metrics.turnaround}h`],
+      ['Berthed on Arrival', `${metrics.berthedPct}%`],
+      ['Rate', `${Math.round(metrics.rate).toLocaleString()} MT/d`],
+      ['EOSP – POB', `${metrics.eospToPob}h avg`],
+      ['POB – All Fast', `${metrics.pobToAllFast}h avg`],
+      ['All Fast – Commenced Ops', `${metrics.allFastToOps}h avg`],
+      ['Ops Complete – Sailing', `${metrics.opsToSailing}h avg`],
+    ],
+  };
+}
+
+function renderPortStatisticsExportHtml(doc){
+  return `
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>${escapeHtml(doc.title)}</title>
+    <style>
+      body{font-family:Arial,sans-serif;margin:28px;color:#1c2434;background:#fff;}
+      h1{margin:0 0 6px;font-size:24px;}
+      .sub{margin:0 0 16px;color:#5f6d82;font-size:13px;}
+      .meta{margin-bottom:18px;font-size:12px;color:#6f7d92;}
+      table{width:100%;border-collapse:collapse;}
+      th,td{border:1px solid #d8dee8;padding:9px 10px;font-size:12px;text-align:left;}
+      th{background:#eef3f8;color:#314258;}
+    </style>
+  </head>
+  <body>
+    <h1>${escapeHtml(doc.title)}</h1>
+    <div class="sub">${escapeHtml(doc.subtitle)}</div>
+    <div class="meta">Generated ${escapeHtml(doc.generatedAt)}</div>
+    <table>
+      <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+      <tbody>
+        ${doc.rows.map(([label,value])=>`<tr><td>${escapeHtml(label)}</td><td>${escapeHtml(value)}</td></tr>`).join('')}
+      </tbody>
+    </table>
+  </body>
+  </html>
+  `;
+}
+
+function exportPortStatistics(format){
+  const doc = buildPortStatisticsExportData();
+  const html = renderPortStatisticsExportHtml(doc);
+  if(format==='excel'){
+    downloadBlob(`${doc.fileBase}.xls`, 'application/vnd.ms-excel;charset=utf-8', html);
+    showToast('Port Statistics exported to Excel');
+    return;
+  }
+  const win = window.open('', '_blank');
+  if(!win){
+    showToast('Pop-up blocked — allow pop-ups to export PDF');
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(()=>{ win.print(); }, 250);
+  showToast('Port Statistics ready to save as PDF');
+}
+
+function buildIntelligenceReportExportData(){
+  const coverage = getIntelCoverageSummary();
+  const workbookRows = getIntelWorkbookRows();
+  return {
+    title:'WAF Report',
+    subtitle:'West Africa Fixtures — Daily Port Line-Up',
+    fileBase:'waf-report-market-intelligence',
+    generatedAt: fmtDate('2026-07-20 09:00'),
+    coverage,
+    workbookRows,
+    lineup: WAF_LINEUP,
+  };
+}
+
+function renderIntelligenceReportExportHtml(doc){
+  return `
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>${escapeHtml(doc.title)}</title>
+    <style>
+      body{font-family:Arial,sans-serif;margin:28px;color:#1c2434;background:#fff;}
+      .header{margin-bottom:22px;padding-bottom:16px;border-bottom:2px solid #d8dee8;}
+      .header h1{margin:0 0 6px;font-size:24px;}
+      .header p{margin:0;color:#5f6d82;font-size:13px;}
+      .meta{margin-top:8px;font-size:12px;color:#6f7d92;}
+      .section{margin-top:22px;}
+      .section h2{margin:0 0 10px;font-size:16px;color:#1c2434;}
+      table{width:100%;border-collapse:collapse;margin-bottom:14px;}
+      th,td{border:1px solid #d8dee8;padding:8px 10px;font-size:12px;text-align:left;vertical-align:top;}
+      th{background:#eef3f8;color:#314258;}
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>${escapeHtml(doc.title)}</h1>
+      <p>${escapeHtml(doc.subtitle)}</p>
+      <div class="meta">Generated ${escapeHtml(doc.generatedAt)} · ${doc.coverage.receivedCount}/${INTEL_REPORT_PORTS.length} ports received · ${doc.coverage.missingCount} pending</div>
+    </div>
+    <div class="section">
+      <h2>Workbook Tracker</h2>
+      <table>
+        <thead><tr><th>Port</th><th>Status</th><th>Received At</th><th>Source</th></tr></thead>
+        <tbody>
+          ${doc.workbookRows.map(row=>`
+            <tr>
+              <td>${escapeHtml(row.port)}</td>
+              <td>${escapeHtml(row.status)}</td>
+              <td>${escapeHtml(row.receivedAt ? fmtDate(row.receivedAt) : 'Not received')}</td>
+              <td>${escapeHtml(row.sourceFile)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="section">
+      <h2>WAF Line-Up</h2>
+      ${doc.lineup.map(group=>`
+        <div style="margin-bottom:18px;">
+          <div style="font-size:13px;font-weight:700;color:#314258;margin-bottom:8px;">${escapeHtml(group.port)}</div>
+          <table>
+            <thead><tr><th>Terminal</th><th>Vessel</th><th>Position</th><th>Operation</th><th>Cargo</th><th>Qty MT</th><th>Comments</th></tr></thead>
+            <tbody>
+              ${group.rows.map(row=>`
+                <tr>
+                  <td>${escapeHtml(row.terminal || row.jetty || '—')}</td>
+                  <td>${escapeHtml(row.vessel)}</td>
+                  <td>${escapeHtml(row.position || '—')}</td>
+                  <td>${escapeHtml(row.operation)}</td>
+                  <td>${escapeHtml(row.cargo)}</td>
+                  <td>${escapeHtml(row.qty)}</td>
+                  <td>${escapeHtml(row.comments || '')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `).join('')}
+    </div>
+  </body>
+  </html>
+  `;
+}
+
+function exportIntelligenceReport(format){
+  const doc = buildIntelligenceReportExportData();
+  const html = renderIntelligenceReportExportHtml(doc);
+  if(format==='excel'){
+    downloadBlob(`${doc.fileBase}.xls`, 'application/vnd.ms-excel;charset=utf-8', html);
+    showToast('Intelligence Report exported to Excel');
+    return;
+  }
+  const win = window.open('', '_blank');
+  if(!win){
+    showToast('Pop-up blocked — allow pop-ups to export PDF');
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  setTimeout(()=>{ win.print(); }, 250);
+  showToast('Intelligence Report ready to save as PDF');
+}
+
 function renderIntelligenceReport(){
   const loaded = STATE.intelReportsLoaded || {};
+  const coverage = getIntelCoverageSummary();
+  const workbookRows = getIntelWorkbookRows();
   return `
   <div class="view-header" style="margin-bottom:14px;align-items:center;">
     <div class="section-label" style="margin:0;flex:1;">Intelligence Report</div>
-    <button class="btn btn-primary btn-sm" onclick="showToast('Intelligence Report exported as PDF')">${ICONS.doc} Export to PDF</button>
+    ${renderIntelExportButtons('report')}
   </div>
+
+  ${coverage.missingCount
+    ? `<div class="alert-banner r" style="margin-bottom:18px;">${ICONS.alert} ${coverage.missingCount} ports still missing before the weekly WAF send on July 20, 2026: ${coverage.missingPorts.slice(0,6).join(', ')}${coverage.missingCount>6?'…':''}</div>`
+    : `<div class="alert-banner g" style="margin-bottom:18px;">${ICONS.check} All tracked ports have responded — the weekly WAF send for July 20, 2026 is ready.</div>`
+  }
 
   <div class="panel" style="margin-bottom:18px;">
     <div class="panel-head"><h3>Report Header</h3></div>
@@ -3219,7 +4432,7 @@ function renderIntelligenceReport(){
           </div>
           <div style="font-family:var(--mono);font-size:11px;color:var(--text-low);">${new Date().toLocaleDateString('en-GB',{day:'2-digit',month:'2-digit',year:'2-digit'})}</div>
         </div>
-        <div style="font-size:11px;color:var(--text-low);margin-top:10px;">Columns: Port · Jetty · Vessel · Position · Operation · Cargo · Qty MT · Comments — grouped by port.</div>
+        <div style="font-size:11px;color:var(--text-low);margin-top:10px;">Columns: Port · Terminal · Vessel · Position · Operation · Cargo · Qty MT · Comments — grouped by port.</div>
       </div>
     </div>
   </div>
@@ -3227,6 +4440,11 @@ function renderIntelligenceReport(){
   <div class="panel" style="margin-bottom:18px;">
     <div class="panel-head"><h3>Port Coverage</h3><span class="meta">Goes green once that port's line-up has been loaded — chase the rest before preparing the report</span></div>
     <div class="panel-body">
+      <div class="field-grid" style="margin-bottom:12px;">
+        <div class="field"><label>Coverage</label><span class="val">${coverage.receivedCount}/${INTEL_REPORT_PORTS.length}</span></div>
+        <div class="field"><label>Missing</label><span class="val" style="color:${coverage.missingCount?'var(--red)':'var(--done)'};">${coverage.missingCount}</span></div>
+        <div class="field"><label>Completion</label><span class="val">${coverage.completionPct}%</span></div>
+      </div>
       <div class="country-pill-grid" style="grid-template-columns:repeat(auto-fill,minmax(190px,1fr));">
         ${INTEL_REPORT_PORTS.map(p=>{
           const ts = loaded[p];
@@ -3239,6 +4457,27 @@ function renderIntelligenceReport(){
             ${ts?`<span style="color:var(--done);">${ICONS.check}</span>`:''}
           </div>`;
         }).join('')}
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" style="margin-bottom:18px;">
+    <div class="panel-head"><h3>Workbook Tracker</h3><span class="meta">Mirrors the Excel tracker with received status and timestamp</span></div>
+    <div class="panel-body">
+      <div class="scroll-x">
+        <table>
+          <thead><tr><th>Port</th><th>Status</th><th>Received At</th><th>Source</th></tr></thead>
+          <tbody>
+            ${workbookRows.map(row=>`
+              <tr>
+                <td class="strong">${row.port}</td>
+                <td>${row.status==='Received' ? `<span class="chip done"><span class="chip-dot"></span>Received</span>` : `<span class="chip alert-r">Missing</span>`}</td>
+                <td class="mono">${row.receivedAt ? fmtDate(row.receivedAt) : 'Not received'}</td>
+                <td>${row.sourceFile}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -3269,10 +4508,14 @@ function renderIntelligenceReport(){
 
 function toggleIntelPortLoaded(port){
   if(!STATE.intelReportsLoaded) STATE.intelReportsLoaded = {};
+  ensureIntelWorkbookState();
   if(STATE.intelReportsLoaded[port]){
     delete STATE.intelReportsLoaded[port];
+    delete STATE.intelWorkbook[port];
   } else {
-    STATE.intelReportsLoaded[port] = '2026-06-26 09:00';
+    const receivedAt = '2026-07-20 09:00';
+    STATE.intelReportsLoaded[port] = receivedAt;
+    STATE.intelWorkbook[port] = {receivedAt, sourceFile:'Manual update'};
     showToast(`${port} line-up marked as received`);
   }
   render();
@@ -3281,16 +4524,29 @@ function toggleIntelPortLoaded(port){
 let lineupFileSeq = 1;
 function addLineupFile(){
   if(!STATE.lineupFiles) STATE.lineupFiles=[];
-  const names = ['Takoradi_lineup.xlsx','Dakar_agent_lineup.pdf','Douala_WAF_lineup.xlsx','Abidjan_lineup_25.06.xlsx'];
-  STATE.lineupFiles.push(names[(lineupFileSeq-1)%names.length] || `lineup_${lineupFileSeq}.xlsx`);
+  const samples = [
+    {name:'Takoradi_lineup.xlsx', port:'Takoradi'},
+    {name:'Dakar_agent_lineup.pdf', port:'Dakar'},
+    {name:'Douala_WAF_lineup.xlsx', port:'Douala'},
+    {name:'Abidjan_lineup_25.06.xlsx', port:'Abidjan'},
+  ];
+  const sample = samples[(lineupFileSeq-1)%samples.length] || {name:`lineup_${lineupFileSeq}.xlsx`, port:'Takoradi'};
+  STATE.lineupFiles.push(sample.name);
   lineupFileSeq++;
-  runLineupOcr();
+  runLineupOcr(sample.port, sample.name);
 }
 
-function runLineupOcr(){
+function runLineupOcr(port, fileName){
   STATE.lineupResult = 'processing';
   render();
   setTimeout(()=>{
+    if(!STATE.intelReportsLoaded) STATE.intelReportsLoaded = {};
+    ensureIntelWorkbookState();
+    const receivedAt = '2026-07-20 09:15';
+    if(port){
+      STATE.intelReportsLoaded[port] = receivedAt;
+      STATE.intelWorkbook[port] = {receivedAt, sourceFile:fileName || 'OCR upload'};
+    }
     STATE.lineupResult = 'done';
     render();
   }, 1100);
@@ -3310,14 +4566,14 @@ function renderLineupResult(){
     <div style="margin-bottom:16px;">
       <div style="font-size:11.5px;font-weight:700;color:var(--steel);text-transform:uppercase;letter-spacing:.4px;margin-bottom:6px;">${group.port}</div>
       <table>
-        <thead><tr><th>Jetty</th><th>Vessel</th><th>Position</th><th>Operation</th><th>Cargo</th><th style="text-align:right;">Qty MT</th><th>Comments</th></tr></thead>
+        <thead><tr><th>Terminal</th><th>Vessel</th><th>Position</th><th>Operation</th><th>Cargo</th><th style="text-align:right;">Qty MT</th><th>Comments</th></tr></thead>
         <tbody>
-          ${group.rows.map(r=>`<tr><td class="mono">${r.jetty||'—'}</td><td class="strong">${r.vessel}</td><td>${r.position||'—'}</td><td>${r.operation}</td><td>${r.cargo}</td><td class="mono" style="text-align:right;">${r.qty}</td><td style="color:var(--amber);">${r.comments||''}</td></tr>`).join('')}
+          ${group.rows.map(r=>`<tr><td class="mono">${r.terminal || r.jetty || '—'}</td><td class="strong">${r.vessel}</td><td>${r.position||'—'}</td><td>${r.operation}</td><td>${r.cargo}</td><td class="mono" style="text-align:right;">${r.qty}</td><td style="color:var(--amber);">${r.comments||''}</td></tr>`).join('')}
         </tbody>
       </table>
     </div>
   `).join('')}
-  <button class="btn btn-primary btn-sm" style="margin-top:6px;" onclick="showToast('Intelligence Report exported as PDF')">${ICONS.doc} Export to PDF</button>
+  <div style="margin-top:8px;">${renderIntelExportButtons('report')}</div>
   `;
 }
 /* ============ MODULE 5: MANAGEMENT DASHBOARD ============ */
@@ -3780,20 +5036,23 @@ function renderPortRestrictionsSection(){
   return renderPortInfoLayout('restrictions', selectedPort, (port)=>{
     const data = PORT_RESTRICTIONS[port];
     return `
-    <div class="panel">
-      <div class="panel-head"><h3>${port}</h3><span class="meta">${data && data.loadedAt ? 'Loaded ' + fmtDate(data.loadedAt) : 'Not loaded'}</span></div>
-      <div class="panel-body">
-        <div class="upload-zone" style="cursor:pointer;margin-bottom:16px;" onclick="showToast('Port restrictions for ${port} parsed via OCR')">
-          ${ICONS.upload}
-          <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload restrictions document for ${port}</div>
-          <div style="margin-top:4px;">OCR extracts draft limits, LOA limits, navigation windows, etc.</div>
+    <div>
+      ${renderPortInfoExportActions('restrictions', port)}
+      <div class="panel">
+        <div class="panel-head"><h3>${port}</h3><span class="meta">${data && data.loadedAt ? 'Loaded ' + fmtDate(data.loadedAt) : 'Not loaded'}</span></div>
+        <div class="panel-body">
+          <div class="upload-zone" style="cursor:pointer;margin-bottom:16px;" onclick="showToast('Port restrictions for ${port} parsed via OCR')">
+            ${ICONS.upload}
+            <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload restrictions document for ${port}</div>
+            <div style="margin-top:4px;">OCR extracts draft limits, LOA limits, navigation windows, etc.</div>
+          </div>
+          ${!data || !data.notes || data.notes.length===0 ? `<div class="empty-state">No restrictions on file for ${port} yet.</div>` : `
+          ${data.sourceFile ? `<div style="font-size:11px;color:var(--text-low);margin-bottom:10px;">Source: ${data.sourceFile}</div>` : ''}
+          <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:8px;">
+            ${data.notes.map(n=>`<li style="font-size:13px;color:var(--text-hi);line-height:1.5;">${n}</li>`).join('')}
+          </ul>
+          `}
         </div>
-        ${!data || !data.notes || data.notes.length===0 ? `<div class="empty-state">No restrictions on file for ${port} yet.</div>` : `
-        ${data.sourceFile ? `<div style="font-size:11px;color:var(--text-low);margin-bottom:10px;">Source: ${data.sourceFile}</div>` : ''}
-        <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:8px;">
-          ${data.notes.map(n=>`<li style="font-size:13px;color:var(--text-hi);line-height:1.5;">${n}</li>`).join('')}
-        </ul>
-        `}
       </div>
     </div>
     `;
@@ -3806,16 +5065,19 @@ function renderPortClearanceSection(){
   return renderPortInfoLayout('clearance', selectedPort, (port)=>{
     const data = PORT_CLEARANCE[port] || {loadedAt:null, notes:''};
     return `
-    <div class="panel">
-      <div class="panel-head"><h3>${port}</h3><span class="meta">${data.loadedAt ? 'Loaded ' + fmtDate(data.loadedAt) : 'Not loaded'}</span></div>
-      <div class="panel-body">
-        <div class="upload-zone" style="cursor:pointer;margin-bottom:16px;" onclick="showToast('Port clearance info for ${port} parsed via OCR')">
-          ${ICONS.upload}
-          <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload clearance procedure document for ${port}</div>
-          <div style="margin-top:4px;">OCR extracts the text below — editable afterwards</div>
+    <div>
+      ${renderPortInfoExportActions('clearance', port)}
+      <div class="panel">
+        <div class="panel-head"><h3>${port}</h3><span class="meta">${data.loadedAt ? 'Loaded ' + fmtDate(data.loadedAt) : 'Not loaded'}</span></div>
+        <div class="panel-body">
+          <div class="upload-zone" style="cursor:pointer;margin-bottom:16px;" onclick="showToast('Port clearance info for ${port} parsed via OCR')">
+            ${ICONS.upload}
+            <div style="margin-top:8px;font-weight:600;color:var(--text-mid);">Upload clearance procedure document for ${port}</div>
+            <div style="margin-top:4px;">OCR extracts the text below — editable afterwards</div>
+          </div>
+          <div class="section-label">Clearance notes (editable)</div>
+          <textarea oninput="updatePortClearanceNotes('${port}',this.value)" placeholder="Describe the clearance process for ${port}: who boards, documents required, typical turnaround, out-of-hours considerations…" style="width:100%;min-height:140px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:8px;padding:12px;color:var(--text-hi);font-size:13px;font-family:var(--sans);line-height:1.6;resize:vertical;">${data.notes||''}</textarea>
         </div>
-        <div class="section-label">Clearance notes (editable)</div>
-        <textarea oninput="updatePortClearanceNotes('${port}',this.value)" placeholder="Describe the clearance process for ${port}: who boards, documents required, typical turnaround, out-of-hours considerations…" style="width:100%;min-height:140px;background:var(--bg-panel-alt);border:1px solid var(--line);border-radius:8px;padding:12px;color:var(--text-hi);font-size:13px;font-family:var(--sans);line-height:1.6;resize:vertical;">${data.notes||''}</textarea>
       </div>
     </div>
     `;
@@ -3857,13 +5119,17 @@ function updateUsefulInfoNotes(port, value){
 
 /* ---- Shared layout: port picker on the left, content panel on the right — used by sub-sections 2, 3, 4 ---- */
 function renderPortInfoLayout(sectionKey, selectedPort, contentFn){
+  const selection = getPortInfoSelection(sectionKey, selectedPort);
   return `
   <div class="grid grid-2" style="grid-template-columns:280px 1fr;gap:18px;align-items:start;">
     <div class="panel">
       <div class="panel-head"><h3>Ports</h3></div>
       <div class="panel-body" style="display:flex;flex-direction:column;gap:4px;padding:10px;max-height:560px;overflow-y:auto;">
         ${PORTS.map(p=>`
-          <div class="nav-item ${selectedPort===p?'active':''}" style="cursor:pointer;color:${selectedPort===p?'#fff':'var(--text-mid)'};" onclick="selectTariffPort('${p}')">
+          <div class="nav-item ${selectedPort===p?'active':''}" style="cursor:pointer;color:${selectedPort===p?'#fff':'var(--text-mid)'};display:flex;align-items:center;gap:8px;" onclick="selectTariffPort('${p}')">
+            ${(sectionKey==='restrictions' || sectionKey==='clearance') ? `
+              <button class="btn btn-ghost btn-sm" style="padding:2px 6px;min-width:auto;border-color:${selection.includes(p)?'rgba(255,255,255,.45)':'var(--line-soft)'};background:${selection.includes(p)?'rgba(255,255,255,.18)':'transparent'};color:inherit;" onclick="event.stopPropagation();togglePortInfoSelection('${sectionKey}','${p}')">${selection.includes(p)?ICONS.check:ICONS.plusSmall}</button>
+            ` : ''}
             <span style="flex:1;">${p}</span>
           </div>
         `).join('')}
